@@ -1,2 +1,28 @@
 packages:
   - packages/*
+
+# pnpm 11+ 預設 strictDepBuilds=true：依賴若有 preinstall/install/postinstall（或帶
+# binding.gyp，隱含 node-gyp rebuild），必須在此逐一明列，未列者會讓 install 失敗
+# （ERR_PNPM_IGNORED_BUILDS，可用 `pnpm approve-builds` 檢視）。新增依賴遇到時，先讀
+# 該套件的 script 再決定 true/false，不要整批放行。
+# 以下在本 workspace 都經由 devDependencies 引入；allowBuilds 只影響本 repo 的安裝。
+# 其中 @nestjs/core、@nestjs/swagger（→ @scarf/scarf）、payload（→ esbuild）同時是
+# 已發布套件的 peer，下游使用者需在自己的 allowBuilds 自行決定。
+allowBuilds:
+  # postinstall 只跑 `opencollective || exit 0`：連到 opencollective.com 抓贊助統計
+  # 並印募款訊息，與功能無關。
+  '@nestjs/core': false
+  # @nestjs/swagger → swagger-ui-dist 帶進來的安裝遙測（回報到 scarf.sh），拒絕。
+  '@scarf/scarf': false
+  # 涵蓋三個版本：0.18（drizzle-kit → @esbuild-kit/esm-loader）、0.25（drizzle-kit、
+  # esbuild-register）、0.28（payload → tsx）。install.js 驗證平台 binary 並把
+  # bin/esbuild 換成原生檔；找不到 @esbuild/<platform> 時才改用 npm 或直接從 registry
+  # 下載。平台 binary 由 optional dependency 提供，不跑也能用。
+  esbuild: false
+
+# 原為 package.json 的 "pnpm.peerDependencyRules"：pnpm 11+ 不再讀取 package.json 的
+# "pnpm" 欄位（升級後 install 會警告該鍵被忽略，`pnpm peers check` 重新回報
+# mcp-handler 的 unmet peer），故移到這裡。
+peerDependencyRules:
+  allowedVersions:
+    mcp-handler@1.1.0>@modelcontextprotocol/sdk: 1.30.0
