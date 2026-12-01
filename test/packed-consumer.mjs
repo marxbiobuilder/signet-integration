@@ -9,9 +9,13 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const pnpm = process.env.npm_execpath;
 assert.ok(pnpm?.includes('pnpm'), 'Run with pnpm test:packed');
 const temporary = mkdtempSync(join(tmpdir(), 'xignet-packed-consumer-'));
+// pnpm 9 exposes a JS entry point here; pnpm 11+ may expose a native executable.
+const [command, prefix] = /\.[cm]?js$/.test(pnpm)
+  ? [process.execPath, [pnpm]]
+  : [pnpm, []];
 const run = (args, cwd) => {
   try {
-    return execFileSync(process.execPath, [pnpm, ...args], {
+    return execFileSync(command, [...prefix, ...args], {
       cwd,
       encoding: 'utf8',
       maxBuffer: 8 * 1024 * 1024,
@@ -51,15 +55,27 @@ try {
         react: manifests.payload.devDependencies.react,
         'react-dom': manifests.payload.devDependencies.react,
       },
-      pnpm: {
-        overrides: {
-          '@xignet/core': archives['@xignet/core'],
-          '@xignet/client': archives['@xignet/client'],
-        },
+    }),
+  );
+  // pnpm 11+ ignores the "pnpm" field in package.json, so overrides live in
+  // pnpm-workspace.yaml (JSON is valid YAML). Without them, the payload tarball's
+  // own @xignet/* dependencies would come from the registry instead.
+  writeFileSync(
+    join(temporary, 'pnpm-workspace.yaml'),
+    JSON.stringify({
+      overrides: {
+        '@xignet/core': archives['@xignet/core'],
+        '@xignet/client': archives['@xignet/client'],
       },
     }),
   );
   run(['install', '--ignore-scripts'], temporary);
+  const lockfile = readFileSync(join(temporary, 'pnpm-lock.yaml'), 'utf8');
+  assert.doesNotMatch(
+    lockfile,
+    /^ {2}'?@xignet\/(core|client)@\d/m,
+    'Packed consumer resolved @xignet/core or @xignet/client from the registry',
+  );
   writeFileSync(
     join(temporary, 'smoke.mjs'),
     `import assert from 'node:assert/strict';

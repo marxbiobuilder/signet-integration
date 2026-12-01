@@ -1,2 +1,23 @@
 packages:
   - packages/*
+
+# pnpm 11+ 預設 strictDepBuilds=true：依賴的 install/postinstall 必須在此逐一明列，
+# 未列者會讓 install 失敗（ERR_PNPM_IGNORED_BUILDS）。新增依賴遇到時，先讀該套件的
+# script 再決定 true/false，不要整批放行。以下全是 devDependency 鏈上的套件，
+# 不會進入發布出去的 tarball。
+allowBuilds:
+  # postinstall 只跑 `opencollective || exit 0`，印募款訊息，與功能無關。
+  '@nestjs/core': false
+  # @nestjs/swagger → swagger-ui-dist 帶進來的安裝遙測（回報到 scarf.sh），拒絕。
+  '@scarf/scarf': false
+  # payload（tsx）與 @payloadcms/db-sqlite（drizzle-kit）的依賴。install.js 只驗證
+  # 平台 binary 並把 bin/esbuild 換成原生檔；平台 binary 由 optional dependency
+  # （@esbuild/<platform>）提供，不跑也能用。
+  esbuild: false
+
+# 原為 package.json 的 "pnpm.peerDependencyRules"：pnpm 11+ 不再讀取 package.json 的
+# "pnpm" 欄位（升級後 install 會警告該鍵被忽略，`pnpm peers check` 重新回報
+# mcp-handler 的 unmet peer），故移到這裡。
+peerDependencyRules:
+  allowedVersions:
+    mcp-handler@1.1.0>@modelcontextprotocol/sdk: 1.30.0
