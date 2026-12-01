@@ -9,7 +9,9 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const pnpm = process.env.npm_execpath;
 assert.ok(pnpm?.includes('pnpm'), 'Run with pnpm test:packed');
 const temporary = mkdtempSync(join(tmpdir(), 'xignet-packed-consumer-'));
-// pnpm 9 exposes a JS entry point here; pnpm 11+ may expose a native executable.
+// npm_execpath is a JS entry point (.js/.cjs/.mjs) when pnpm 11 or earlier is
+// installed from npm, and a native executable for pnpm 12+ or for standalone,
+// Homebrew and @pnpm/exe installs. Run JS entries through Node, native ones directly.
 const [command, prefix] = /\.[cm]?js$/.test(pnpm)
   ? [process.execPath, [pnpm]]
   : [pnpm, []];
@@ -70,11 +72,23 @@ try {
     }),
   );
   run(['install', '--ignore-scripts'], temporary);
+  // Every lockfile entry for @xignet/core and @xignet/client must be a packed
+  // tarball (`file:`), never a registry version. Collect the resolutions first so
+  // a failure prints them instead of the whole lockfile, and so a lockfile format
+  // change (no entries found) fails instead of passing vacuously.
   const lockfile = readFileSync(join(temporary, 'pnpm-lock.yaml'), 'utf8');
-  assert.doesNotMatch(
-    lockfile,
-    /^ {2}'?@xignet\/(core|client)@\d/m,
-    'Packed consumer resolved @xignet/core or @xignet/client from the registry',
+  const resolved = { '@xignet/core': new Set(), '@xignet/client': new Set() };
+  for (const [, name, version] of lockfile.matchAll(
+    /^ {2}'?(@xignet\/(?:core|client))@([^\s'(]+)/gm,
+  )) {
+    resolved[name].add(version.startsWith('file:') ? 'file:' : version);
+  }
+  assert.deepStrictEqual(
+    Object.fromEntries(
+      Object.entries(resolved).map(([name, set]) => [name, [...set]]),
+    ),
+    { '@xignet/core': ['file:'], '@xignet/client': ['file:'] },
+    'Packed consumer must resolve @xignet/core and @xignet/client only to the packed tarballs',
   );
   writeFileSync(
     join(temporary, 'smoke.mjs'),
