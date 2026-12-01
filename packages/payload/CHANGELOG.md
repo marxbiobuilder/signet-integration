@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.1.3-beta.0] - 2026-12-01
+
+- Build and publish with pnpm 12.23.0. This prerelease verifies the publish workflow under pnpm 12; runtime code is unchanged from 0.1.2.
+- README: name where strict-peer pnpm consumers apply the `mcp-handler` peer rule on pnpm 11+ (`pnpm-workspace.yaml`) and on older pnpm (`"pnpm".peerDependencyRules` in `package.json`).
+
 ## [0.1.2] - 2026-11-15
 
 - Promote the staging-verified login button to stable; runtime code is unchanged from 0.1.2-staging.0.

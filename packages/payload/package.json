@@ -1,6 +1,6 @@
 {
   "name": "@xignet/payload",
-  "version": "0.1.2",
+  "version": "0.1.3-beta.0",
   "type": "module",
   "description": "Xignet OAuth resource and OIDC integration for Payload v3.",
   "license": "MIT",
