@@ -52,6 +52,7 @@ async function fixture(t, legacyAPIKeys = false) {
       admissionScopes: ['cms:access'],
       collections: {
         documents: { read: ['cms:read'], create: ['cms:write', 'cms:publish'] },
+        assets: { read: ['cms:read'], readFiles: ['cms:files'] },
         pages: {
           read: ['cms:read'],
           create: ['cms:write', 'cms:publish'],
@@ -90,6 +91,16 @@ async function fixture(t, legacyAPIKeys = false) {
         slug: 'documents',
         upload: { staticDir: `${dir}/uploads`, mimeTypes: ['text/plain'] },
         access: { read: () => true, create: localAccess },
+        fields: [{ name: 'name', type: 'text', required: true }],
+      },
+      {
+        slug: 'assets',
+        upload: { staticDir: `${dir}/assets`, mimeTypes: ['text/plain'] },
+        // Services may only read shared assets; others keep normal access.
+        access: {
+          read: ({ req }) =>
+            isXignetService(req) ? { name: { equals: 'shared' } } : true,
+        },
         fields: [{ name: 'name', type: 'text', required: true }],
       },
       { slug: 'private-data', access: { read: () => true }, fields: [] },
@@ -139,7 +150,7 @@ async function fixture(t, legacyAPIKeys = false) {
       aud: `${origin}/api/mcp`,
       sub: 'service:sync',
       client_id: 'service:sync',
-      scope: 'cms:access cms:read cms:write cms:publish cms:sync',
+      scope: 'cms:access cms:read cms:write cms:publish cms:sync cms:files',
       exp: Math.floor(Date.now() / 1000) + 120,
       ...extra,
     })
@@ -167,6 +178,8 @@ async function fixture(t, legacyAPIKeys = false) {
     sign,
     request,
     payload,
+    config,
+    dir,
     integration,
     disable: () => {
       active = false;
@@ -378,5 +391,211 @@ test('transitional API keys coexist with Xignet-only humans and REST service tok
       collection: 'users',
       data: { email: 'editor@example.test', password: 'anything' },
     }),
+  );
+});
+
+test('upload file bytes need readFiles, a single safe filename and the collection read access', async (t) => {
+  const f = await fixture(t);
+  const token = await f.sign();
+  const upload = (name, filename, text) =>
+    f.payload.create({
+      collection: 'assets',
+      data: { name },
+      file: {
+        data: Buffer.from(text),
+        mimetype: 'text/plain',
+        name: filename,
+        size: Buffer.byteLength(text),
+      },
+    });
+  await upload('shared', 'shared file.txt', 'shared bytes');
+  await upload('private', 'private.txt', 'private bytes');
+  await f.payload.create({
+    collection: 'documents',
+    data: { name: 'unlisted' },
+    file: {
+      data: Buffer.from('document bytes'),
+      mimetype: 'text/plain',
+      name: 'document.txt',
+      size: 14,
+    },
+  });
+  const adapterDenied = async (response) =>
+    response.status === 403 &&
+    (await response.clone().json()).error === 'insufficient_permission';
+
+  await t.test('GET and Range read an encoded filename', async () => {
+    const full = await f.request('/assets/file/shared%20file.txt', token);
+    assert.equal(full.status, 200);
+    assert.equal(await full.text(), 'shared bytes');
+    const partial = await f.request(
+      '/assets/file/shared%20file.txt',
+      token,
+      'GET',
+      undefined,
+      { range: 'bytes=0-5' },
+    );
+    assert.equal(partial.status, 206);
+    assert.equal(await partial.text(), 'shared');
+  });
+
+  await t.test('HEAD is authorized for the app to map to GET', async () => {
+    const url = 'https://cms.example.test/api/assets/file/shared%20file.txt';
+    const allowed = await f.integration.rest(
+      new Request(url, {
+        method: 'HEAD',
+        headers: { authorization: `Bearer ${token}` },
+      }),
+      f.payload,
+      async () => new Response(null, { status: 204 }),
+    );
+    assert.equal(allowed.status, 204);
+    const denied = await f.integration.rest(
+      new Request(url, {
+        method: 'HEAD',
+        headers: {
+          authorization: `Bearer ${await f.sign({ scope: 'cms:access cms:read' })}`,
+        },
+      }),
+      f.payload,
+      async () => new Response(null, { status: 204 }),
+    );
+    assert.equal(denied.status, 403);
+  });
+
+  await t.test('the collection read access still filters files', async () => {
+    const response = await f.request('/assets/file/private.txt', token);
+    assert.equal(response.status, 403);
+    assert.equal(await adapterDenied(response), false);
+  });
+
+  await t.test('both read and readFiles scopes are required', async () => {
+    for (const scope of ['cms:access cms:read', 'cms:access cms:files'])
+      assert.ok(
+        await adapterDenied(
+          await f.request(
+            '/assets/file/shared%20file.txt',
+            await f.sign({ scope }),
+          ),
+        ),
+        scope,
+      );
+  });
+
+  await t.test('collections without readFiles keep files closed', async () => {
+    assert.ok(
+      await adapterDenied(
+        await f.request('/documents/file/document.txt', token),
+      ),
+    );
+  });
+
+  await t.test('unsafe or ambiguous filenames are refused', async () => {
+    for (const path of [
+      '/assets/file/..',
+      '/assets/file/%2e%2e',
+      '/assets/file/..%2Fprivate.txt',
+      '/assets/file/a%2Fb.txt',
+      '/assets/file/a%5Cb.txt',
+      '/assets/file/a%00b.txt',
+      '/assets/file/shared%2520file.txt',
+      '/assets/file/%E0%A4%A',
+      '/assets/file/shared%20file.txt/',
+      '/assets/file/a/b.txt',
+      '/assets%2Ffile/shared%20file.txt',
+    ])
+      assert.ok(await adapterDenied(await f.request(path, token)), path);
+  });
+
+  await t.test('other methods and method overrides stay closed', async () => {
+    for (const [method, headers] of [
+      ['POST', {}],
+      ['POST', { 'x-http-method-override': 'GET' }],
+      ['POST', { 'x-payload-http-method-override': 'GET' }],
+      ['DELETE', {}],
+    ])
+      assert.ok(
+        await adapterDenied(
+          await f.request(
+            '/assets/file/shared%20file.txt',
+            token,
+            method,
+            undefined,
+            headers,
+          ),
+        ),
+        `${method} ${JSON.stringify(headers)}`,
+      );
+  });
+
+  await t.test(
+    'an unwrapped entry point still needs readFiles at the access layer',
+    async () => {
+      const direct = async (scope) => {
+        const request = new Request(
+          'https://cms.example.test/api/assets/file/shared%20file.txt',
+          {
+            headers: {
+              authorization: `Bearer ${await f.sign({ scope })}`,
+            },
+          },
+        );
+        return handleEndpoints({
+          config: f.config,
+          request,
+          payloadInstanceCacheKey: f.dir,
+        });
+      };
+      assert.equal((await direct('cms:access cms:read')).status, 403);
+      assert.equal((await direct('cms:access cms:read cms:files')).status, 200);
+    },
+  );
+});
+
+test('readFiles is rejected without a read policy or on a non-upload collection', async () => {
+  const base = {
+    issuer: 'https://issuer.example.test',
+    jwksUri: 'https://issuer.example.test/jwks',
+    resource: 'https://cms.example.test/api/mcp',
+    admissionScopes: ['cms:access'],
+    userCollection: 'users',
+    resolveUser: async () => ({ status: 'denied', reason: 'disabled' }),
+    mcp: { enabled: false, collections: {} },
+  };
+  assert.throws(
+    () =>
+      createXignetPayload({
+        ...base,
+        rest: {
+          enabled: true,
+          admissionScopes: ['cms:access'],
+          collections: { pages: { readFiles: ['cms:files'] } },
+        },
+      }),
+    /also require a read policy/,
+  );
+  const integration = createXignetPayload({
+    ...base,
+    rest: {
+      enabled: true,
+      admissionScopes: ['cms:access'],
+      collections: { pages: { read: ['cms:read'], readFiles: ['cms:files'] } },
+    },
+  });
+  await assert.rejects(
+    buildConfig({
+      secret: randomBytes(32).toString('hex'),
+      serverURL: 'https://cms.example.test',
+      telemetry: false,
+      admin: { user: 'users', importMap: { autoGenerate: false } },
+      typescript: { autoGenerate: false },
+      db: sqliteAdapter({ client: { url: ':memory:' } }),
+      collections: [
+        { slug: 'users', auth: true, fields: [] },
+        { slug: 'pages', fields: [{ name: 'title', type: 'text' }] },
+      ],
+      plugins: [integration.plugin()],
+    }),
+    /require an upload collection: pages/,
   );
 });

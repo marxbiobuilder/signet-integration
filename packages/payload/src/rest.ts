@@ -19,6 +19,11 @@ export interface RestEntityPolicy {
   readonly read?: readonly string[];
   readonly create?: readonly string[];
   readonly update?: readonly string[];
+  /**
+   * Upload collections only: allow GET and HEAD `/<slug>/file/<filename>`.
+   * File reads require these scopes in addition to `read`.
+   */
+  readonly readFiles?: readonly string[];
 }
 export interface RestOptions {
   readonly enabled: boolean;
@@ -62,6 +67,18 @@ class Refused extends Error {
     super('Xignet REST access refused');
   }
 }
+/** One raw path segment, decoded once as Payload does; nothing that could change on a second decode. */
+function uploadFilename(raw: string): boolean {
+  let name: string;
+  try {
+    name = decodeURIComponent(raw);
+  } catch {
+    return false;
+  }
+  return (
+    name !== '.' && name !== '..' && !/[/\\%\u0000-\u001f\u007f]/.test(name)
+  );
+}
 const bearer = (headers: Headers) =>
   /^Bearer(?:\s|$)/i.test(headers.get('authorization') ?? '');
 
@@ -86,6 +103,9 @@ export function createRest<TUser extends TypedUser>(
       ...Object.values(rest.globals ?? {}),
     ])
       for (const value of Object.values(policy)) scopes(value);
+    for (const policy of Object.values(rest.collections))
+      if (policy.readFiles && !policy.read)
+        throw new Error('REST file reads also require a read policy');
     for (const endpoint of rest.endpoints ?? []) {
       if (
         !/^\/[a-zA-Z0-9/_-]+$/.test(endpoint.path) ||
@@ -112,7 +132,20 @@ export function createRest<TUser extends TypedUser>(
     if (!rest) return;
     const path = new URL(request.url).pathname;
     const root = apiRoot;
-    if (!path.startsWith(`${root}/`) || /%|\\|\/\//.test(path)) return;
+    if (!path.startsWith(`${root}/`)) return;
+    const file = /^\/([a-zA-Z0-9_-]+)\/file\/([^/]+)$/.exec(
+      path.slice(root.length),
+    );
+    if (file) {
+      const policy = rest.collections[file[1]];
+      return policy?.read &&
+        policy.readFiles &&
+        (request.method === 'GET' || request.method === 'HEAD') &&
+        uploadFilename(file[2])
+        ? [...policy.read, ...policy.readFiles]
+        : undefined;
+    }
+    if (/%|\\|\/\//.test(path)) return;
     const relative = path.slice(root.length);
     const endpoint = rest.endpoints?.find(
       (e) => e.path === relative && e.method === request.method,
@@ -187,10 +220,18 @@ export function createRest<TUser extends TypedUser>(
     return { ...user, _strategy: 'xignet-rest', [key]: marker } as TypedUser;
   }
   const guard =
-    (existing: Access | undefined, required?: readonly string[]): Access =>
+    (
+      existing: Access | undefined,
+      required?: readonly string[],
+      files?: readonly string[],
+    ): Access =>
     async (args) => {
       const p = principal(args.req);
-      if (p && (!required || !hasAllScopes(p.identity, required))) return false;
+      // Payload checks collection read access before serving upload bytes.
+      const needed = args.isReadingStaticFile
+        ? required && files && [...required, ...files]
+        : required;
+      if (p && (!needed || !hasAllScopes(p.identity, needed))) return false;
       // Keep all application access filters, including explicit local service policy.
       return existing ? existing(args) : Boolean(args.req.user);
     };
@@ -266,11 +307,15 @@ export function createRest<TUser extends TypedUser>(
       if (!rest?.enabled) return config;
       if (apiRoot !== (config.routes?.api ?? '/api'))
         throw new Error('REST API root must match the Payload API route');
-      for (const slug of Object.keys(rest.collections)) {
+      for (const [slug, policy] of Object.entries(rest.collections)) {
         const collection = config.collections?.find((c) => c.slug === slug);
         if (!collection || collection.auth)
           throw new Error(
             `REST requires a non-auth content collection: ${slug}`,
+          );
+        if (policy.readFiles && !collection.upload)
+          throw new Error(
+            `REST file reads require an upload collection: ${slug}`,
           );
       }
       for (const slug of Object.keys(rest.globals ?? {}))
@@ -322,7 +367,11 @@ export function createRest<TUser extends TypedUser>(
             : {}),
           access: {
             ...c.access,
-            read: guard(c.access?.read, rest.collections[c.slug]?.read),
+            read: guard(
+              c.access?.read,
+              rest.collections[c.slug]?.read,
+              rest.collections[c.slug]?.readFiles,
+            ),
             create: guard(c.access?.create, rest.collections[c.slug]?.create),
             update: guard(c.access?.update, rest.collections[c.slug]?.update),
             delete: guard(c.access?.delete),

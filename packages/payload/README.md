@@ -171,6 +171,12 @@ Directory audit records use generated `x-request-id` correlation IDs, local acto
 
 REST is opt-in and shares the CMS `resource` audience with MCP, normally `https://cms.example.com/api/mcp`. Directory has its own audience. Configure `rest.enabled`, `admissionScopes`, explicit `collections` / `globals` operation scopes, and optional exact custom `endpoints`. REST and MCP each enforce their own route, scope and local access policies. Only document GET, collection POST, document PATCH and global GET/POST are supported by the REST adapter. Delete, bulk update, auth, versions and GraphQL routes are denied for REST Bearer tokens.
 
+**Upload file bytes** are closed unless an upload collection opts in with `readFiles`, for example `media: { read: ['cms:read'], readFiles: ['cms:read'] }`. The adapter then allows `GET` and `HEAD` `/<slug>/file/<filename>` for tokens holding both `read` and `readFiles`.
+- The filename must be a single path segment. It is decoded once, as Payload does. A segment that fails to decode, or decodes to `.`, `..` or anything containing `/`, `\`, `%` or a control character, is refused.
+- Payload still applies the collection's read access before serving a file, including a returned `where` constraint. The adapter's access guard also requires `readFiles` for these static-file reads, so an entry point that skips `integration.rest` does not serve files on the `read` scope alone.
+- `Range`, the `prefix` query and the storage adapter's response are passed through unchanged.
+- Payload 3.93 only routes `GET` for files. If your app serves `HEAD`, wrap it with `integration.rest` like the other methods, then answer it from a `GET` without the body.
+
 ```ts
 const integration = xignetPlugin({
   // Existing provider, users, MCP and login configuration...

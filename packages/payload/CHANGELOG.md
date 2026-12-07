@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- REST: upload collections can opt in to Bearer reads of file bytes with `readFiles`. The adapter allows `GET` and `HEAD` `/<slug>/file/<filename>` with a single, once-decoded filename, and requires `readFiles` in addition to `read` at both the route and the static-file access check. Collection read access, `Range` and `prefix` behave as before.
+
 ## [0.1.2] - 2026-11-15
 
 - Promote the staging-verified login button to stable; runtime code is unchanged from 0.1.2-staging.0.
