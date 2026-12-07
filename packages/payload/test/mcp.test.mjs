@@ -7,12 +7,17 @@ import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { test } from 'node:test';
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
-import { buildConfig, createLocalReq, getPayload } from 'payload';
+import {
+  buildConfig,
+  createLocalReq,
+  getPayload,
+  handleEndpoints,
+} from 'payload';
 import { sqliteAdapter } from '@payloadcms/db-sqlite';
 import { createXignetPayload } from '../dist/v3.js';
 import { createXignetRouteHandlers } from '../dist/next.js';
 
-async function fixture(t, writesEnabled = true) {
+async function fixture(t, writesEnabled = true, extra = {}) {
   // mcp-handler owns a process-wide cleanup interval with no public dispose.
   // Explicitly release intervals created by this fixture after all assertions.
   const intervals = new Set();
@@ -82,6 +87,7 @@ async function fixture(t, writesEnabled = true) {
       scopesSupported: ['cms:publish'],
     },
   };
+  if (extra.rest) options.rest = extra.rest;
   const xignet = createXignetPayload(options);
   const config = await buildConfig({
     secret: randomBytes(32).toString('hex'),
@@ -142,7 +148,8 @@ async function fixture(t, writesEnabled = true) {
         ],
       },
     ],
-    plugins: [xignet.plugin()],
+    endpoints: extra.endpoints,
+    plugins: [xignet.plugin(), ...(extra.plugins ?? [])],
   });
   const oldForcePush = process.env.PAYLOAD_FORCE_DRIZZLE_PUSH;
   process.env.PAYLOAD_FORCE_DRIZZLE_PUSH = 'true';
@@ -201,6 +208,8 @@ async function fixture(t, writesEnabled = true) {
   let id = 0;
   return {
     payload,
+    config,
+    folder,
     options,
     xignet,
     checkedDocuments,
@@ -608,6 +617,195 @@ test('official MCP enforces external identity, scopes and Payload access', async
   );
 });
 
+test('the MCP path skips the REST adapter only when Payload runs the Xignet MCP handler', async (t) => {
+  const call = async (f, method) => {
+    let reached = false;
+    const response = await f.xignet.rest(
+      new Request(f.options.resource, {
+        method,
+        headers: { authorization: `Bearer ${await f.token()}` },
+      }),
+      f.payload,
+      { path: new URL(f.options.resource).pathname },
+      async () => {
+        reached = true;
+        return new Response(null, { status: 204 });
+      },
+    );
+    return { reached, status: response.status };
+  };
+  const plain = await fixture(t);
+  for (const method of ['POST', 'GET'])
+    assert.deepEqual(await call(plain, method), { reached: true, status: 204 });
+  // A root route registered before the plugin that also matches /mcp.
+  // Payload's matcher decides: `/m/:x?cp` also matches `/mcp` (the optional
+  // parameter takes its slash with it).
+  const param = await fixture(t, true, {
+    endpoints: [
+      { path: '/:tool', method: 'post', handler: () => new Response('custom') },
+      {
+        path: '/m/:x?cp',
+        method: 'get',
+        handler: () => new Response('custom'),
+      },
+    ],
+  });
+  for (const method of ['POST', 'GET'])
+    assert.deepEqual(await call(param, method), {
+      reached: false,
+      status: 401,
+    });
+  // A collection named mcp, added by a later plugin, is resolved before root endpoints.
+  const collection = await fixture(t, true, {
+    plugins: [
+      (c) => ({
+        ...c,
+        collections: [...c.collections, { slug: 'mcp', fields: [] }],
+      }),
+    ],
+  });
+  for (const method of ['POST', 'GET'])
+    assert.deepEqual(await call(collection, method), {
+      reached: false,
+      status: 401,
+    });
+});
+
+test('the MCP exemption follows the dispatch path, not the request URL', async (t) => {
+  const f = await fixture(t);
+  const mcp = new URL(f.options.resource);
+  const elsewhere = new URL(mcp.pathname.replace(/\/mcp$/, '/posts'), mcp);
+  const call = async (url, path) => {
+    let reached = false;
+    const response = await f.xignet.rest(
+      new Request(url, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${await f.token()}` },
+      }),
+      f.payload,
+      { path },
+      async (dispatched) => {
+        reached = dispatched;
+        return new Response(null, { status: 204 });
+      },
+    );
+    return { reached, status: response.status };
+  };
+  // Payload will dispatch to MCP: the MCP handler applies its own policy.
+  assert.deepEqual(await call(elsewhere, mcp.pathname), {
+    reached: mcp.pathname,
+    status: 204,
+  });
+  // Payload strips one trailing slash before matching, so this is still MCP.
+  assert.deepEqual(await call(elsewhere, `${mcp.pathname}/`), {
+    reached: `${mcp.pathname}/`,
+    status: 204,
+  });
+  // The URL is the MCP resource, but Payload will run another handler.
+  const other = await call(mcp, elsewhere.pathname);
+  assert.equal(other.reached, false);
+  assert.notEqual(other.status, 204);
+  // Real dispatch from another URL reaches Payload MCP, whose transport
+  // (mcp-handler) compares the request URL with the MCP path and answers 404.
+  const request = new Request(elsewhere, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${await f.token()}`,
+      'content-type': 'application/json',
+      accept: 'application/json, text/event-stream',
+    },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+  });
+  const served = await f.xignet.rest(
+    request,
+    f.payload,
+    { path: mcp.pathname },
+    (path) =>
+      handleEndpoints({
+        config: f.config,
+        path,
+        request,
+        payloadInstanceCacheKey: f.folder,
+      }),
+  );
+  assert.equal(served.status, 404);
+  // With trailingSlash the request URL ends in a slash too; the wrapper passes
+  // it to MCP, but the transport compares the slashless MCP path and answers 404.
+  const slashed = new Request(`${f.options.resource}/`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${await f.token()}`,
+      'content-type': 'application/json',
+      accept: 'application/json, text/event-stream',
+    },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+  });
+  const trailing = await f.xignet.rest(
+    slashed,
+    f.payload,
+    { path: `${mcp.pathname}/` },
+    (path) =>
+      handleEndpoints({
+        config: f.config,
+        path,
+        request: slashed,
+        payloadInstanceCacheKey: f.folder,
+      }),
+  );
+  assert.equal(trailing.status, 404);
+});
+
+test('wrapped MCP requests reach MCP authentication through Payload dispatch, and a shadowing handler is refused with a valid REST credential', async (t) => {
+  const send = (f, token) => {
+    const request = new Request(f.options.resource, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+    });
+    const dispatch = { path: new URL(request.url).pathname };
+    return f.xignet.rest(request, f.payload, dispatch, (path) =>
+      handleEndpoints({
+        config: f.config,
+        path,
+        request,
+        payloadInstanceCacheKey: f.folder,
+      }),
+    );
+  };
+  const plain = await fixture(t);
+  const served = await send(plain, await plain.token());
+  assert.equal(served.status, 200);
+  assert.match(await served.text(), /"tools"/);
+  // Without a token's MCP scopes, MCP itself refuses (its own policy, not REST's).
+  assert.equal((await send(plain, await plain.token('cms:read'))).status, 403);
+  let reached = false;
+  const shadowed = await fixture(t, true, {
+    endpoints: [
+      {
+        path: '/:tool',
+        method: 'post',
+        handler: () => {
+          reached = true;
+          return new Response('custom');
+        },
+      },
+    ],
+    rest: {
+      enabled: true,
+      admissionScopes: ['cms:access'],
+      collections: { bulletins: { read: ['cms:read'] } },
+    },
+  });
+  const refused = await send(shadowed, await shadowed.token());
+  assert.equal(refused.status, 403);
+  assert.equal((await refused.json()).error, 'insufficient_permission');
+  assert.equal(reached, false);
+});
+
 test('unsafe or ambiguous MCP policies are rejected at configuration', async () => {
   const options = {
     issuer: 'https://issuer.example',
@@ -670,6 +868,23 @@ test('unsafe or ambiguous MCP policies are rejected at configuration', async () 
       endpoints: [
         { path: '/mcp', method: 'post', handler: () => new Response() },
       ],
+    }),
+    /already exists/,
+  );
+  // Payload matches root paths case-insensitively and resolves collections first.
+  await assert.rejects(
+    integration.plugin()({
+      ...config,
+      endpoints: [
+        { path: '/MCP', method: 'get', handler: () => new Response() },
+      ],
+    }),
+    /already exists/,
+  );
+  await assert.rejects(
+    integration.plugin()({
+      ...config,
+      collections: [...config.collections, { slug: 'mcp', fields: [] }],
     }),
     /already exists/,
   );

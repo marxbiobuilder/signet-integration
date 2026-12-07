@@ -51,7 +51,8 @@
   "dependencies": {
     "@xignet/core": "workspace:^",
     "jose": "^5.10.0",
-    "@xignet/client": "workspace:^"
+    "@xignet/client": "workspace:^",
+    "path-to-regexp": "6.3.0"
   },
   "peerDependencies": {
     "react": "^19.0.0",
