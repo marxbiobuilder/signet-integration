@@ -12,7 +12,7 @@ import { sqliteAdapter } from '@payloadcms/db-sqlite';
 import { createXignetPayload } from '../dist/v3.js';
 import { createXignetRouteHandlers } from '../dist/next.js';
 
-async function fixture(t, writesEnabled = true) {
+async function fixture(t, writesEnabled = true, extra = {}) {
   // mcp-handler owns a process-wide cleanup interval with no public dispose.
   // Explicitly release intervals created by this fixture after all assertions.
   const intervals = new Set();
@@ -142,7 +142,8 @@ async function fixture(t, writesEnabled = true) {
         ],
       },
     ],
-    plugins: [xignet.plugin()],
+    endpoints: extra.endpoints,
+    plugins: [xignet.plugin(), ...(extra.plugins ?? [])],
   });
   const oldForcePush = process.env.PAYLOAD_FORCE_DRIZZLE_PUSH;
   process.env.PAYLOAD_FORCE_DRIZZLE_PUSH = 'true';
@@ -608,6 +609,49 @@ test('official MCP enforces external identity, scopes and Payload access', async
   );
 });
 
+test('the MCP path skips the REST adapter only when Payload runs the Xignet MCP handler', async (t) => {
+  const call = async (f, method) => {
+    let reached = false;
+    const response = await f.xignet.rest(
+      new Request(f.options.resource, {
+        method,
+        headers: { authorization: `Bearer ${await f.token()}` },
+      }),
+      f.payload,
+      async () => {
+        reached = true;
+        return new Response(null, { status: 204 });
+      },
+    );
+    return { reached, status: response.status };
+  };
+  const plain = await fixture(t);
+  for (const method of ['POST', 'GET'])
+    assert.deepEqual(await call(plain, method), { reached: true, status: 204 });
+  // A root route registered before the plugin that also matches /mcp.
+  const param = await fixture(t, true, {
+    endpoints: [
+      { path: '/:tool', method: 'post', handler: () => new Response('custom') },
+    ],
+  });
+  assert.deepEqual(await call(param, 'POST'), { reached: false, status: 401 });
+  assert.deepEqual(await call(param, 'GET'), { reached: true, status: 204 });
+  // A collection named mcp, added by a later plugin, is resolved before root endpoints.
+  const collection = await fixture(t, true, {
+    plugins: [
+      (c) => ({
+        ...c,
+        collections: [...c.collections, { slug: 'mcp', fields: [] }],
+      }),
+    ],
+  });
+  for (const method of ['POST', 'GET'])
+    assert.deepEqual(await call(collection, method), {
+      reached: false,
+      status: 401,
+    });
+});
+
 test('unsafe or ambiguous MCP policies are rejected at configuration', async () => {
   const options = {
     issuer: 'https://issuer.example',
@@ -670,6 +714,23 @@ test('unsafe or ambiguous MCP policies are rejected at configuration', async () 
       endpoints: [
         { path: '/mcp', method: 'post', handler: () => new Response() },
       ],
+    }),
+    /already exists/,
+  );
+  // Payload matches root paths case-insensitively and resolves collections first.
+  await assert.rejects(
+    integration.plugin()({
+      ...config,
+      endpoints: [
+        { path: '/MCP', method: 'get', handler: () => new Response() },
+      ],
+    }),
+    /already exists/,
+  );
+  await assert.rejects(
+    integration.plugin()({
+      ...config,
+      collections: [...config.collections, { slug: 'mcp', fields: [] }],
     }),
     /already exists/,
   );

@@ -65,9 +65,15 @@ async function fixture(t, legacyAPIKeys = false) {
           create: ['cms:write', 'cms:publish'],
           update: ['cms:write', 'cms:publish'],
         },
+        shadowed: {
+          read: ['cms:read'],
+          create: ['cms:write'],
+          update: ['cms:write'],
+        },
       },
       globals: {
         settings: { read: ['cms:read'], update: ['cms:write', 'cms:publish'] },
+        banner: { read: ['cms:read'] },
       },
       services: [{ subject: 'service:sync', clientId: 'service:sync' }],
       endpoints: [
@@ -78,6 +84,7 @@ async function fixture(t, legacyAPIKeys = false) {
       ],
     },
   });
+  const custom = () => Response.json({ custom: true });
   const localAccess = ({ req }) =>
     isXignetService(req) || req.user?.role === 'editor';
   const config = await buildConfig({
@@ -97,7 +104,23 @@ async function fixture(t, legacyAPIKeys = false) {
           update: localAccess,
           delete: localAccess,
         },
+        // Custom routes that cannot match a native list or document path.
+        endpoints: [
+          { path: '/:id/preview', method: 'get', handler: () => custom() },
+          { path: '/reports/:id?', method: 'get', handler: () => custom() },
+        ],
         fields: [{ name: 'title', type: 'text', required: true }],
+      },
+      {
+        // Custom handlers Payload selects before the native document, create and update handlers.
+        slug: 'shadowed',
+        access: { read: () => true, create: () => true, update: () => true },
+        endpoints: [
+          { path: '/:id', method: 'get', handler: () => custom() },
+          { path: '/', method: 'post', handler: () => custom() },
+          { path: '/:key', method: 'patch', handler: () => custom() },
+        ],
+        fields: [{ name: 'title', type: 'text' }],
       },
       {
         slug: 'documents',
@@ -166,6 +189,12 @@ async function fixture(t, legacyAPIKeys = false) {
         access: { read: () => true, update: localAccess },
         fields: [{ name: 'title', type: 'text' }],
       },
+      {
+        slug: 'banner',
+        access: { read: () => true },
+        endpoints: [{ path: '/', method: 'get', handler: () => custom() }],
+        fields: [{ name: 'title', type: 'text' }],
+      },
     ],
     endpoints: [
       {
@@ -209,19 +238,28 @@ async function fixture(t, legacyAPIKeys = false) {
               }
             : c.slug === 'bin2'
               ? { ...c, trash: true }
-              : c.slug === 'late'
+              : c.slug === 'shadowed'
                 ? {
                     ...c,
+                    // Shadows the native list handler.
                     endpoints: [
-                      ...(c.endpoints || []),
-                      {
-                        path: '/File/:name',
-                        method: 'get',
-                        handler: () => new Response('shadow'),
-                      },
+                      ...c.endpoints,
+                      { path: '/:any?', method: 'get', handler: custom },
                     ],
                   }
-                : c,
+                : c.slug === 'late'
+                  ? {
+                      ...c,
+                      endpoints: [
+                        ...(c.endpoints || []),
+                        {
+                          path: '/File/:name',
+                          method: 'get',
+                          handler: () => new Response('shadow'),
+                        },
+                      ],
+                    }
+                  : c,
         ),
       }),
     ],
@@ -978,6 +1016,42 @@ test('upload file bytes need readFiles, a single safe filename and the collectio
   );
 });
 
+test('native REST grants never admit a custom handler Payload selects first', async (t) => {
+  const f = await fixture(t);
+  const token = await f.sign();
+  const denied = async (response) =>
+    response.status === 403 &&
+    (await response.clone().json()).error === 'insufficient_permission';
+  const shadowed = await f.payload.create({
+    collection: 'shadowed',
+    data: { title: 'shadowed' },
+  });
+  for (const [path, method, data] of [
+    [`/shadowed/${shadowed.id}`, 'GET'],
+    // Shadowed by a plugin loaded after Xignet.
+    ['/shadowed', 'GET'],
+    ['/shadowed', 'POST', { title: 'created' }],
+    [`/shadowed/${shadowed.id}`, 'PATCH', { title: 'updated' }],
+    ['/globals/banner', 'GET'],
+  ])
+    assert.ok(
+      await denied(await f.request(path, token, method, data)),
+      `${method} ${path}`,
+    );
+  // Custom routes that cannot match leave native reads working.
+  const page = await f.payload.create({
+    collection: 'pages',
+    data: { title: 'native page' },
+  });
+  const one = await f.request(`/pages/${page.id}`, token);
+  assert.equal(one.status, 200);
+  assert.equal((await one.json()).title, 'native page');
+  const list = await f.request('/pages', token);
+  assert.equal(list.status, 200);
+  assert.ok((await list.json()).docs.some((d) => d.id === page.id));
+  assert.equal((await f.request('/globals/settings', token)).status, 200);
+});
+
 test('readFiles is rejected without a read policy or on a non-upload collection', async () => {
   const base = {
     issuer: 'https://issuer.example.test',
@@ -1144,10 +1218,35 @@ test('readFiles is rejected without a read policy or on a non-upload collection'
       ],
     },
   });
+  // Payload looks collections up case-sensitively, so `/Media/...` is a root route, not a media file.
+  createXignetPayload({
+    ...base,
+    rest: {
+      enabled: true,
+      admissionScopes: ['cms:access'],
+      collections: { media: { read: ['cms:read'], readFiles: ['cms:files'] } },
+      endpoints: [
+        { path: '/Media/file/status', method: 'GET', scopes: ['cms:sync'] },
+      ],
+    },
+  });
+  // The MCP path belongs to the MCP handler and its own policy.
+  assert.throws(
+    () =>
+      createXignetPayload({
+        ...base,
+        rest: {
+          enabled: true,
+          admissionScopes: ['cms:access'],
+          collections: {},
+          endpoints: [{ path: '/MCP', method: 'POST', scopes: ['cms:sync'] }],
+        },
+      }),
+    /cannot use the MCP path/,
+  );
   // Exact GET rules in an opted-in file namespace must use the spelling the adapter looks up.
   for (const path of [
     '/media/FILE/status',
-    '/Media/file/status',
     '/media/file/status/',
     '/media/file/a%20b',
     '/media/file/a/b',

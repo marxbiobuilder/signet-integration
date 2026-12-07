@@ -473,14 +473,23 @@ export function createXignetPayload<TUser extends TypedUser>(
           },
         }),
       };
-      const original = (config.endpoints ?? []).filter(
-        (e) => e.path === '/mcp',
-      );
-      if (original.length)
+      // Payload matches root paths case-insensitively and resolves collections first.
+      if (
+        (config.endpoints ?? []).some((e) => e.path.toLowerCase() === '/mcp') ||
+        (config.collections ?? []).some((c) => c.slug === 'mcp')
+      )
         throw new Error(
-          'Install Xignet MCP once; another /mcp endpoint already exists',
+          'Install Xignet MCP once; another /mcp endpoint or collection already exists',
         );
-      const result = rest.enhance(await mcpPlugin(mcpOptions)(config));
+      // The MCP plugin pushes onto config.endpoints in place; snapshot before it runs.
+      const before = new Set(config.endpoints ?? []);
+      const installed = await mcpPlugin(mcpOptions)(config);
+      const added = new Set(
+        (installed.endpoints ?? []).filter(
+          (e) => !before.has(e) && e.path === '/mcp',
+        ),
+      );
+      const result = rest.enhance(installed);
       if (!enabled) return result;
       result.collections = result.collections?.map((c) => {
         const p = collections[c.slug];
@@ -563,7 +572,7 @@ export function createXignetPayload<TUser extends TypedUser>(
         };
       });
       result.endpoints = result.endpoints?.map((endpoint) =>
-        endpoint.path !== '/mcp'
+        !added.has(endpoint)
           ? endpoint
           : {
               ...endpoint,
@@ -677,6 +686,12 @@ export function createXignetPayload<TUser extends TypedUser>(
                 }
               },
             },
+      );
+      // Only these wrapped Xignet MCP handlers may skip the REST adapter.
+      rest.trustMcpEndpoints(
+        (result.endpoints ?? []).filter(
+          (e) => !before.has(e) && e.path === '/mcp',
+        ),
       );
       return result;
     },

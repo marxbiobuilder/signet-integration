@@ -112,19 +112,78 @@ function fileRouteShadows(endpoints: readonly Endpoint[]): Endpoint[] {
       !cannotMatchFileRoute(e.path),
   );
 }
-/** Payload appends its native upload endpoints after custom ones; the last `/file/:filename` is native. */
-function nativeFileRoute(endpoints: readonly Endpoint[] | false): boolean {
-  if (!endpoints) return false;
+/**
+ * Whether Payload's matcher (path-to-regexp 6: case-insensitive, whole path) could
+ * match `pattern` against the adjusted request `path`. Decided exactly for literal
+ * and plain `:param` segments; a differing literal first segment also rules a
+ * pattern out. Any other syntax counts as a possible match.
+ */
+function mayMatch(pattern: string, path: string): boolean {
+  const have = pattern.split('/');
+  const want = path.split('/');
+  const literal = (s: string) => /^[A-Za-z0-9_-]+$/.test(s);
+  if (
+    literal(have[1] ?? '') &&
+    have[1].toLowerCase() !== want[1]?.toLowerCase()
+  )
+    return false;
+  if (pattern === '/') return path === '/';
+  if (
+    have[0] !== '' ||
+    !have.slice(1).every((s) => literal(s) || /^:[A-Za-z0-9_]+$/.test(s))
+  )
+    return true;
+  return (
+    have.length === want.length &&
+    have.every((s, i) =>
+      s.startsWith(':')
+        ? want[i] !== ''
+        : s.toLowerCase() === want[i].toLowerCase(),
+    )
+  );
+}
+/**
+ * Payload appends its native endpoints after custom ones, so the last entry with
+ * this method and path is native. Returns its index, or -1.
+ */
+function nativeIndex(
+  endpoints: readonly Endpoint[],
+  method: string,
+  path: string,
+): number {
   let native = endpoints.length - 1;
   while (
     native >= 0 &&
-    !(
-      endpoints[native].method === 'get' &&
-      endpoints[native].path === '/file/:filename'
-    )
+    !(endpoints[native].method === method && endpoints[native].path === path)
   )
     native--;
+  return native;
+}
+function nativeFileRoute(endpoints: readonly Endpoint[] | false): boolean {
+  if (!endpoints) return false;
+  const native = nativeIndex(endpoints, 'get', '/file/:filename');
   return native >= 0 && !fileRouteShadows(endpoints.slice(0, native)).length;
+}
+/**
+ * True only when Payload, which runs the first matching endpoint, will select the
+ * native handler at `nativePath` for this request, so a grant for that native
+ * operation never admits a custom handler.
+ */
+function nativeSelected(
+  endpoints: readonly Endpoint[] | false | undefined,
+  method: string,
+  nativePath: string,
+  path: string,
+): boolean {
+  if (!endpoints) return false;
+  const m = method.toLowerCase();
+  const native = nativeIndex(endpoints, m, nativePath);
+  return (
+    native >= 0 &&
+    !endpoints
+      .slice(0, native)
+      .some((e) => e.method === m && mayMatch(e.path, path))
+  );
 }
 const isPlainObject = (value: unknown) =>
   typeof value === 'object' &&
@@ -171,8 +230,8 @@ export function createRest<TUser extends TypedUser>(
       if (endpoint.method !== 'GET') continue;
       const [, first = '', second = '', ...tail] = endpoint.path.split('/');
       const opted = Object.entries(rest.collections).find(
-        ([slug, policy]) =>
-          policy.readFiles && slug.toLowerCase() === first.toLowerCase(),
+        // Payload looks collections up case-sensitively; only `file` is matched case-insensitively.
+        ([slug, policy]) => policy.readFiles && slug === first,
       );
       if (
         opted &&
@@ -197,6 +256,9 @@ export function createRest<TUser extends TypedUser>(
         throw new Error(
           'REST custom endpoint requires an exact path and method',
         );
+      // The MCP path belongs to the MCP handler and its own policy.
+      if (endpoint.path.toLowerCase() === '/mcp')
+        throw new Error('REST custom endpoint cannot use the MCP path');
       scopes(endpoint.scopes);
     }
     for (const service of rest.services ?? [])
@@ -210,7 +272,23 @@ export function createRest<TUser extends TypedUser>(
   }
   const verifier =
     rest && createTokenVerifier({ ...options, audience: options.resource });
-  const apiRoot = new URL(options.resource).pathname.replace(/\/mcp$/, '');
+  const mcpPathname = new URL(options.resource).pathname;
+  const apiRoot = mcpPathname.replace(/\/mcp$/, '');
+  /** Handlers the official MCP plugin registered for this integration. */
+  const mcpHandlers = new WeakSet<object>();
+  /**
+   * MCP authenticates its own Bearer tokens, so the adapter steps aside only when
+   * Payload will run the Xignet MCP handler: no collection named `mcp` (resolved
+   * first, case-sensitively) and no earlier root endpoint that could match.
+   */
+  function mcpSelected(method: string, payload: Payload): boolean {
+    if (Object.hasOwn(payload.collections, 'mcp')) return false;
+    const m = method.toLowerCase();
+    const first = (payload.config.endpoints || []).find(
+      (e) => e.method === m && mayMatch(e.path, '/mcp'),
+    );
+    return first !== undefined && mcpHandlers.has(first.handler);
+  }
   /** Scopes of an exact GET rule on this upload file, so a stricter rule is never skipped. */
   const exactFileScopes = (slug: string, filename: string) =>
     rest?.endpoints?.find(
@@ -262,13 +340,21 @@ export function createRest<TUser extends TypedUser>(
     const endpoint = exact(method);
     if (endpoint) return endpoint.scopes;
     const parts = relative.slice(1).split('/');
+    // Native grants apply only when Payload will run the native handler, not a custom one.
     if (parts[0] === 'globals' && parts.length === 2) {
       const policy = rest.globals?.[parts[1]];
-      return method === 'GET'
-        ? policy?.read
-        : method === 'POST'
-          ? policy?.update
-          : undefined;
+      const granted =
+        method === 'GET'
+          ? policy?.read
+          : method === 'POST'
+            ? policy?.update
+            : undefined;
+      const endpoints = payload.globals.config.find(
+        (g) => g.slug === parts[1],
+      )?.endpoints;
+      return granted && nativeSelected(endpoints, method, '/', '/')
+        ? granted
+        : undefined;
     }
     const policy = rest.collections[parts[0]];
     if (!policy || (parts.length !== 1 && parts.length !== 2)) return;
@@ -278,9 +364,25 @@ export function createRest<TUser extends TypedUser>(
       !/^(?:[0-9]+|[a-fA-F0-9]{24}|[a-fA-F0-9-]{36})$/.test(parts[1])
     )
       return;
-    if (method === 'GET') return policy.read;
-    if (parts.length === 1 && method === 'POST') return policy.create;
-    if (parts.length === 2 && method === 'PATCH') return policy.update;
+    const granted =
+      method === 'GET'
+        ? policy.read
+        : parts.length === 1 && method === 'POST'
+          ? policy.create
+          : parts.length === 2 && method === 'PATCH'
+            ? policy.update
+            : undefined;
+    const [nativePath, adjusted] =
+      parts.length === 1 ? ['/', '/'] : ['/:id', `/${parts[1]}`];
+    return granted &&
+      nativeSelected(
+        payload.collections[parts[0]]?.config.endpoints,
+        method,
+        nativePath,
+        adjusted,
+      )
+      ? granted
+      : undefined;
   }
   async function authenticate(headers: Headers, payload: Payload) {
     if (!rest?.enabled || !verifier) throw new Refused(401);
@@ -396,12 +498,14 @@ export function createRest<TUser extends TypedUser>(
       payload: Payload,
       next: () => Promise<Response>,
     ): Promise<Response> {
-      // MCP owns its own Bearer validation and route policy, except that no Bearer
-      // request may carry a method override: Payload could dispatch another path.
+      // MCP owns its own Bearer validation and route policy when Payload will run
+      // the Xignet MCP handler. No Bearer request may carry a method override:
+      // Payload could dispatch another path.
       if (
         !bearer(request.headers) ||
-        (new URL(request.url).pathname === new URL(options.resource).pathname &&
-          !methodOverride(request.headers))
+        (new URL(request.url).pathname === mcpPathname &&
+          !methodOverride(request.headers) &&
+          mcpSelected(request.method, payload))
       )
         return next();
       const requestId = randomUUID();
@@ -460,6 +564,10 @@ export function createRest<TUser extends TypedUser>(
       });
       return response;
     },
+    /** Record the endpoints the official MCP plugin added, so only they skip the adapter. */
+    trustMcpEndpoints(endpoints: readonly Endpoint[]): void {
+      for (const endpoint of endpoints) mcpHandlers.add(endpoint.handler);
+    },
     enhance(config: Config): Config {
       if (!rest?.enabled) return config;
       if (apiRoot !== (config.routes?.api ?? '/api'))
@@ -501,19 +609,18 @@ export function createRest<TUser extends TypedUser>(
                         req,
                         isGraphQL,
                       }) => {
-                        if (
-                          !bearer(headers) ||
-                          isGraphQL ||
-                          (req &&
-                            req.pathname === new URL(options.resource).pathname)
-                        )
+                        if (!bearer(headers) || isGraphQL)
                           return { user: null };
+                        // A request the wrapper admitted keeps its verified user, even on
+                        // the MCP path when a custom handler (not Xignet MCP) answers it.
                         const current = authenticated.getStore();
                         if (
                           current &&
                           current.authorization === headers.get('authorization')
                         )
                           return { user: current.user };
+                        if (req && req.pathname === mcpPathname)
+                          return { user: null };
                         try {
                           return { user: await authenticate(headers, payload) };
                         } catch {
