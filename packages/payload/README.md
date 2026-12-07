@@ -185,6 +185,7 @@ REST is opt-in and shares the CMS `resource` audience with MCP, normally `https:
 - REST collection slugs starting with `globals` are a configuration error, because Payload routes those paths to globals or root endpoints.
 - `Range`, the `prefix` query and the storage adapter's response pass through unchanged. Signed redirects, direct provider URLs and shared caches in front of the CMS have their own access and expiry rules.
 - Payload 3.93 only routes `GET` for files. The adapter authorizes `HEAD`; to serve it, export `HEAD` explicitly, wrap it with `integration.rest` like the other methods and answer it from a `GET` without the body. Next.js's implicit `HEAD` calls the `GET` export with a `HEAD` request, which Payload does not route to the file handler. Any `path` passed to `handleEndpoints` must come from the same request URL the wrapper saw, as `@payloadcms/next` does.
+- `@payloadcms/next` dispatches a path it rebuilds from Next's decoded segments with `encodeURIComponent`. The adapter therefore authorizes a Bearer request only when its path after the API root is already in that spelling (each segment equals `encodeURIComponent(decodeURIComponent(segment))`), so the adapter and Payload match the same text. Other spellings, such as `%65` for `e`, `%2E` for `.` or a literal `+`, are refused. Payload's own upload URLs and `encodeURIComponent`-built paths are unaffected.
 
 ```ts
 const integration = xignetPlugin({

@@ -884,6 +884,24 @@ test('upload file bytes need readFiles, a single safe filename and the collectio
   );
 
   await t.test(
+    'only the spelling @payloadcms/next dispatches is authorized',
+    async () => {
+      // Next decodes each segment and Payload receives it re-encoded with
+      // encodeURIComponent, so another spelling could select another handler.
+      for (const path of [
+        '/assets/file/shar%65d%20file.txt',
+        '/assets/file/shared+file.txt',
+        '/assets/file/shared%20file%2Etxt',
+      ])
+        assert.ok(await adapterDenied(await f.request(path, token)), path);
+      assert.equal(
+        (await f.request('/assets/file/shared%20file.txt', token)).status,
+        200,
+      );
+    },
+  );
+
+  await t.test(
     'exact rules inside an opted-in file namespace keep their scopes',
     async () => {
       const filesOnly = await f.sign({
@@ -1225,6 +1243,11 @@ test('readFiles is rejected without a read policy or on a non-upload collection'
   await assert.rejects(
     mediaConfig('/f/:x?ile/:name'),
     /conflict with a custom GET endpoint on media: \/f\/:x\?ile\/:name/,
+  );
+  // So does an optional unnamed parameter.
+  await assert.rejects(
+    mediaConfig('/f/(\\d+)?ile/:name'),
+    /conflict with a custom GET endpoint on media/,
   );
   // A custom HEAD handler could answer instead of the native GET the adapter authorizes.
   await assert.rejects(

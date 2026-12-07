@@ -17,7 +17,7 @@ import type {
   Where,
 } from 'payload';
 import { sanitizeFilename } from 'payload/shared';
-import { match } from 'path-to-regexp';
+import { match, parse } from 'path-to-regexp';
 import type { XignetPayloadOptions } from './types.js';
 
 export interface RestEntityPolicy {
@@ -96,17 +96,31 @@ function uploadFilename(raw: string): boolean {
   }
 }
 /**
- * The literal text every match of a path-to-regexp 6 pattern starts with: the text
- * before the first special character, minus a `/` or `.` that a parameter would
- * take as its optional prefix.
+ * The literal text every match of a path-to-regexp 6 pattern starts with: the
+ * parser's first token when it is a string. A leading parameter or group, or a
+ * pattern the parser rejects, has no mandatory text.
  */
 function mandatoryPrefix(pattern: string): string {
-  const special = pattern.search(/[:{(*?+\\]/);
-  if (special < 0) return pattern;
-  const prefix = pattern.slice(0, special);
-  return pattern[special] === ':' && /[/.]$/.test(prefix)
-    ? prefix.slice(0, -1)
-    : prefix;
+  try {
+    const first = parse(pattern)[0];
+    return typeof first === 'string' ? first : '';
+  } catch {
+    return '';
+  }
+}
+/**
+ * `@payloadcms/next` dispatches a path it rebuilds from Next's decoded segments
+ * with `encodeURIComponent`. Accept only paths already in that spelling, so the
+ * adapter and Payload match the same text.
+ */
+function canonicalPath(path: string): boolean {
+  return path.split('/').every((segment) => {
+    try {
+      return encodeURIComponent(decodeURIComponent(segment)) === segment;
+    } catch {
+      return false;
+    }
+  });
 }
 /**
  * True only when Payload's matcher (path-to-regexp 6, case-insensitive) provably
@@ -313,6 +327,7 @@ export function createRest<TUser extends TypedUser>(
     const root = apiRoot;
     if (!path.startsWith(`${root}/`)) return;
     const relative = path.slice(root.length);
+    if (!canonicalPath(relative)) return;
     // Payload rebuilds the URL (and can change the pathname) for a POST with a GET
     // override, so Bearer requests may not carry override headers at all.
     if (methodOverride(request.headers)) return;
