@@ -31,6 +31,7 @@ async function fixture(t, legacyAPIKeys = false) {
   let active = true;
   let user;
   const storageDocs = [];
+  let imagesRead = () => true;
   const integration = createXignetPayload({
     issuer,
     jwksUri: `${issuer}/jwks`,
@@ -55,6 +56,8 @@ async function fixture(t, legacyAPIKeys = false) {
         documents: { read: ['cms:read'], create: ['cms:write', 'cms:publish'] },
         assets: { read: ['cms:read'], readFiles: ['cms:files'] },
         images: { read: ['cms:read'], readFiles: ['cms:files'] },
+        bin: { read: ['cms:read'], readFiles: ['cms:files'] },
+        late: { read: ['cms:read'], readFiles: ['cms:files'] },
         pages: {
           read: ['cms:read'],
           create: ['cms:write', 'cms:publish'],
@@ -68,6 +71,8 @@ async function fixture(t, legacyAPIKeys = false) {
       endpoints: [
         { path: '/sync/info', method: 'GET', scopes: ['cms:sync'] },
         { path: '/sync/file/status', method: 'GET', scopes: ['cms:sync'] },
+        { path: '/assets/file/status', method: 'GET', scopes: ['cms:sync'] },
+        { path: '/assets/file/status', method: 'POST', scopes: ['cms:sync'] },
       ],
     },
   });
@@ -106,6 +111,27 @@ async function fixture(t, legacyAPIKeys = false) {
           read: ({ req }) =>
             isXignetService(req) ? { name: { equals: 'shared' } } : true,
         },
+        // A custom non-GET handler inside the opted-in file namespace.
+        endpoints: [
+          {
+            path: '/file/status',
+            method: 'post',
+            handler: () => Response.json({ posted: true }),
+          },
+        ],
+        fields: [{ name: 'name', type: 'text', required: true }],
+      },
+      {
+        slug: 'bin',
+        trash: true,
+        upload: { staticDir: `${dir}/bin`, mimeTypes: ['text/plain'] },
+        access: { read: () => true, delete: () => true, update: () => true },
+        fields: [{ name: 'name', type: 'text', required: true }],
+      },
+      {
+        slug: 'late',
+        upload: { staticDir: `${dir}/late`, mimeTypes: ['text/plain'] },
+        access: { read: () => true },
         fields: [{ name: 'name', type: 'text', required: true }],
       },
       {
@@ -120,7 +146,7 @@ async function fixture(t, legacyAPIKeys = false) {
             },
           ],
         },
-        access: { read: () => true },
+        access: { read: (args) => imagesRead(args) },
         fields: [{ name: 'name', type: 'text', required: true }],
       },
       { slug: 'private-data', access: { read: () => true }, fields: [] },
@@ -149,7 +175,28 @@ async function fixture(t, legacyAPIKeys = false) {
           }),
       },
     ],
-    plugins: [integration.plugin()],
+    plugins: [
+      integration.plugin(),
+      // A plugin loaded after Xignet adds a GET endpoint that would shadow the native file route.
+      (incoming) => ({
+        ...incoming,
+        collections: incoming.collections.map((c) =>
+          c.slug === 'late'
+            ? {
+                ...c,
+                endpoints: [
+                  ...(c.endpoints || []),
+                  {
+                    path: '/File/:name',
+                    method: 'get',
+                    handler: () => new Response('shadow'),
+                  },
+                ],
+              }
+            : c,
+        ),
+      }),
+    ],
   });
   process.env.PAYLOAD_FORCE_DRIZZLE_PUSH = 'true';
   const payload = await getPayload({ config, key: dir });
@@ -207,6 +254,9 @@ async function fixture(t, legacyAPIKeys = false) {
     dir,
     storageDocs,
     integration,
+    setImagesRead: (fn) => {
+      imagesRead = fn;
+    },
     disable: () => {
       active = false;
     },
@@ -681,6 +731,122 @@ test('upload file bytes need readFiles, a single safe filename and the collectio
       );
     },
   );
+
+  await t.test(
+    'exact rules inside an opted-in file namespace keep their scopes',
+    async () => {
+      const filesOnly = await f.sign({
+        scope: 'cms:access cms:read cms:files',
+      });
+      // A stricter exact GET rule adds to the file scopes instead of being skipped.
+      for (const path of ['/assets/file/status', '/assets/file/stat%75s'])
+        assert.ok(await adapterDenied(await f.request(path, filesOnly)), path);
+      assert.equal(
+        await adapterDenied(await f.request('/assets/file/status', token)),
+        false,
+      );
+      // A custom POST on the same path reaches its exact rule and handler.
+      const posted = await f.request('/assets/file/status', token, 'POST');
+      assert.equal(posted.status, 200);
+      assert.deepEqual(await posted.json(), { posted: true });
+      assert.ok(
+        await adapterDenied(
+          await f.request('/assets/file/status', filesOnly, 'POST'),
+        ),
+      );
+    },
+  );
+
+  await t.test(
+    'an endpoint added by a later plugin that could shadow the file route closes it',
+    async () => {
+      await f.payload.create({
+        collection: 'late',
+        data: { name: 'late' },
+        file: {
+          data: Buffer.from('late bytes'),
+          mimetype: 'text/plain',
+          name: 'late.txt',
+          size: 10,
+        },
+      });
+      assert.ok(
+        await adapterDenied(await f.request('/late/file/late.txt', token)),
+      );
+    },
+  );
+
+  await t.test(
+    'a wrapped request is judged only as the principal the wrapper verified',
+    async () => {
+      const url = 'https://cms.example.test/api/images/file/picture.txt';
+      const other = await f.sign({ jti: 'other' });
+      const response = await f.integration.rest(
+        new Request(url, { headers: { authorization: `Bearer ${token}` } }),
+        f.payload,
+        () =>
+          handleEndpoints({
+            config: f.config,
+            // The inner request no longer carries the verified token.
+            request: new Request(url, {
+              headers: { authorization: `Bearer ${other}` },
+            }),
+            payloadInstanceCacheKey: f.dir,
+          }),
+      );
+      assert.equal(response.status, 403);
+      const unauthenticated = await f.integration.rest(
+        new Request(url, { headers: { authorization: `Bearer ${token}` } }),
+        f.payload,
+        () =>
+          handleEndpoints({
+            config: f.config,
+            request: new Request(url),
+            payloadInstanceCacheKey: f.dir,
+          }),
+      );
+      assert.equal(unauthenticated.status, 403);
+    },
+  );
+
+  await t.test('a malformed access result is refused', async () => {
+    f.setImagesRead(() => 1);
+    try {
+      const response = await f.request('/images/file/picture.txt', token);
+      assert.equal(response.status, 403);
+      assert.equal(await adapterDenied(response), false);
+    } finally {
+      f.setImagesRead(() => true);
+    }
+  });
+
+  await t.test(
+    'a trashed upload record no longer serves its file',
+    async () => {
+      const doc = await f.payload.create({
+        collection: 'bin',
+        data: { name: 'binned' },
+        file: {
+          data: Buffer.from('binned bytes'),
+          mimetype: 'text/plain',
+          name: 'binned.txt',
+          size: 12,
+        },
+      });
+      assert.equal(
+        (await f.request('/bin/file/binned.txt', token)).status,
+        200,
+      );
+      await f.payload.update({
+        collection: 'bin',
+        id: doc.id,
+        data: { deletedAt: new Date().toISOString() },
+      });
+      const trashed = await f.request('/bin/file/binned.txt', token);
+      assert.equal(trashed.status, 403);
+      assert.equal(await adapterDenied(trashed), false);
+    },
+  );
 });
 
 test('readFiles is rejected without a read policy or on a non-upload collection', async () => {
@@ -728,6 +894,20 @@ test('readFiles is rejected without a read policy or on a non-upload collection'
       }),
     /only to upload collections/,
   );
+  assert.throws(
+    () =>
+      createXignetPayload({
+        ...base,
+        rest: {
+          enabled: true,
+          admissionScopes: ['cms:access'],
+          collections: {
+            'globals-media': { read: ['cms:read'], readFiles: ['cms:files'] },
+          },
+        },
+      }),
+    /cannot use a globals slug: globals-media/,
+  );
   const shadowed = createXignetPayload({
     ...base,
     rest: {
@@ -763,6 +943,34 @@ test('readFiles is rejected without a read policy or on a non-upload collection'
     }),
     /conflict with a custom GET endpoint on media: \/:id\/download/,
   );
+  const mediaConfig = (path) =>
+    buildConfig({
+      secret: randomBytes(32).toString('hex'),
+      serverURL: 'https://cms.example.test',
+      telemetry: false,
+      admin: { user: 'users', importMap: { autoGenerate: false } },
+      typescript: { autoGenerate: false },
+      db: sqliteAdapter({ client: { url: ':memory:' } }),
+      collections: [
+        { slug: 'users', auth: true, fields: [] },
+        {
+          slug: 'media',
+          upload: true,
+          endpoints: [
+            { path, method: 'get', handler: () => new Response('custom') },
+          ],
+          fields: [],
+        },
+      ],
+      plugins: [shadowed.plugin()],
+    });
+  // Payload matches endpoint paths case-insensitively.
+  await assert.rejects(
+    mediaConfig('/File/:name'),
+    /conflict with a custom GET endpoint on media: \/File\/:name/,
+  );
+  // A literal first segment other than `file` cannot match `/file/<name>`.
+  await mediaConfig('/reports/:id?');
   await assert.rejects(
     buildConfig({
       secret: randomBytes(32).toString('hex'),

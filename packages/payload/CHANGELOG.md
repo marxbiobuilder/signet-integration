@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- REST: upload collections can opt in to Bearer reads of file bytes with `readFiles`. The adapter allows `GET` and `HEAD` `/<slug>/file/<filename>` with a single, once-decoded filename that Payload's `sanitizeFilename` leaves unchanged, and requires `readFiles` in addition to `read` at both the route and the static-file access check. For Xignet principals a plain `true` read rule still requires a matching upload record, and a Bearer request without a verified principal is refused. A custom GET endpoint that could shadow the file route, or `readFiles` on a global, is a configuration error. Collection read access, `Range` and `prefix` behave as before.
+- REST: upload collections can opt in to Bearer reads of file bytes with `readFiles`. The adapter allows `GET` and `HEAD` `/<slug>/file/<filename>` with a single, once-decoded filename that Payload's `sanitizeFilename` leaves unchanged, and requires `readFiles` in addition to `read` at both the route and the static-file access check. For Xignet principals the read rule also requires a matching upload record that is not in the trash, malformed access results are refused, and a Bearer request is judged only as the principal the wrapper verified. A custom GET endpoint that could shadow the file route (case-insensitively), `readFiles` on a global or a `globals*` slug is a configuration error; endpoints added by later plugins are checked per request. Exact endpoint rules on the file path keep their scopes. Collection read access, `Range` and `prefix` behave as before.
 
 ## [0.1.2] - 2026-11-15
 

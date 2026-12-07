@@ -8,11 +8,13 @@ import {
 import { validateScopes } from '@xignet/core/oauth';
 import type {
   Access,
+  AccessResult,
   Config,
   Endpoint,
   Payload,
   PayloadRequest,
   TypedUser,
+  Where,
 } from 'payload';
 import { sanitizeFilename } from 'payload/shared';
 import type { XignetPayloadOptions } from './types.js';
@@ -92,16 +94,38 @@ function uploadFilename(raw: string): boolean {
     return false;
   }
 }
-/** Could this custom collection endpoint match `/file/<filename>` before Payload's file handler? */
-function shadowsFileRoute(endpoint: Endpoint): boolean {
-  if (endpoint.method !== 'get') return false;
-  const segments = endpoint.path.split('/').filter(Boolean);
-  return (
-    /[*?+(){}]/.test(endpoint.path) ||
-    (segments.length === 2 &&
-      (segments[0] === 'file' || segments[0].startsWith(':')))
+/**
+ * True only when Payload's matcher (path-to-regexp 6, case-insensitive) cannot
+ * match this endpoint path against `/file/<filename>`: the root, a literal first
+ * segment other than `file`, or a single plain parameter segment.
+ */
+function cannotMatchFileRoute(path: string): boolean {
+  if (path === '/' || /^\/:[A-Za-z0-9_]+$/.test(path)) return true;
+  const first = /^\/([A-Za-z0-9_-]+)(?:\/|$)/.exec(path)?.[1];
+  return first !== undefined && first.toLowerCase() !== 'file';
+}
+/** GET endpoints that Payload would try before its native file handler and that could match it. */
+function fileRouteShadows(endpoints: readonly Endpoint[]): Endpoint[] {
+  return endpoints.filter(
+    (e) => e.method === 'get' && !cannotMatchFileRoute(e.path),
   );
 }
+/** Payload appends its native upload endpoints after custom ones; the last `/file/:filename` is native. */
+function nativeFileRoute(endpoints: readonly Endpoint[] | false): boolean {
+  if (!endpoints) return false;
+  let native = endpoints.length - 1;
+  while (
+    native >= 0 &&
+    !(
+      endpoints[native].method === 'get' &&
+      endpoints[native].path === '/file/:filename'
+    )
+  )
+    native--;
+  return native >= 0 && !fileRouteShadows(endpoints.slice(0, native)).length;
+}
+/** Payload dispatches any path starting with `/globals` to globals. */
+const reachableCollectionSlug = (slug: string) => !slug.startsWith('globals');
 const bearer = (headers: Headers) =>
   /^Bearer(?:\s|$)/i.test(headers.get('authorization') ?? '');
 
@@ -126,9 +150,12 @@ export function createRest<TUser extends TypedUser>(
       ...Object.values(rest.globals ?? {}),
     ])
       for (const value of Object.values(policy)) scopes(value);
-    for (const policy of Object.values(rest.collections))
+    for (const [slug, policy] of Object.entries(rest.collections)) {
       if (policy.readFiles && !policy.read)
         throw new Error('REST file reads also require a read policy');
+      if (policy.readFiles && !reachableCollectionSlug(slug))
+        throw new Error(`REST file reads cannot use a globals slug: ${slug}`);
+    }
     for (const policy of Object.values(rest.globals ?? {}))
       if ('readFiles' in policy)
         throw new Error('REST file reads apply only to upload collections');
@@ -154,25 +181,48 @@ export function createRest<TUser extends TypedUser>(
   const verifier =
     rest && createTokenVerifier({ ...options, audience: options.resource });
   const apiRoot = new URL(options.resource).pathname.replace(/\/mcp$/, '');
-  function route(request: Request): readonly string[] | undefined {
+  function route(
+    request: Request,
+    payload: Payload,
+  ): readonly string[] | undefined {
     if (!rest) return;
     const path = new URL(request.url).pathname;
     const root = apiRoot;
     if (!path.startsWith(`${root}/`)) return;
-    const file = /^\/([a-zA-Z0-9_-]+)\/file\/([^/]+)$/.exec(
-      path.slice(root.length),
-    );
+    const relative = path.slice(root.length);
+    const plain = !/%|\\|\/\//.test(path);
+    const file = /^\/([a-zA-Z0-9_-]+)\/file\/([^/]+)$/.exec(relative);
     const files = file && rest.collections[file[1]];
-    if (file && files?.read && files.readFiles)
-      return (request.method === 'GET' || request.method === 'HEAD') &&
-        uploadFilename(file[2])
+    const fileRoute =
+      files?.read && files.readFiles
         ? [...files.read, ...files.readFiles]
         : undefined;
-    if (/%|\\|\/\//.test(path)) return;
-    const relative = path.slice(root.length);
-    const endpoint = rest.endpoints?.find(
-      (e) => e.path === relative && e.method === request.method,
-    );
+    const exact = (method: string) =>
+      plain
+        ? rest.endpoints?.find(
+            (e) => e.path === relative && e.method === method,
+          )
+        : undefined;
+    if (file && fileRoute) {
+      const read = request.method === 'GET' || request.method === 'HEAD';
+      // Other methods on this path reach custom handlers; only their exact policy applies.
+      if (!read) return exact(request.method)?.scopes;
+      if (
+        !uploadFilename(file[2]) ||
+        !nativeFileRoute(
+          payload.collections[file[1]]?.config.endpoints ?? false,
+        )
+      )
+        return;
+      // A stricter exact GET policy on the same file still applies, however the name is encoded.
+      const target = `/${file[1]}/file/${decodeURIComponent(file[2])}`;
+      const strict = rest.endpoints?.find(
+        (e) => e.path === target && e.method === 'GET',
+      );
+      return [...fileRoute, ...(strict?.scopes ?? [])];
+    }
+    if (!plain) return;
+    const endpoint = exact(request.method);
     if (endpoint) return endpoint.scopes;
     const parts = relative.slice(1).split('/');
     if (parts[0] === 'globals' && parts.length === 2) {
@@ -247,11 +297,12 @@ export function createRest<TUser extends TypedUser>(
       existing: Access | undefined,
       required?: readonly string[],
       files?: readonly string[],
+      trash = false,
     ): Access =>
     async (args) => {
       const p = principal(args.req);
       if (args.isReadingStaticFile)
-        return fileAccess(args, p, existing, required, files);
+        return fileAccess(args, p, existing, required, files, trash);
       if (p && (!required || !hasAllScopes(p.identity, required))) return false;
       // Keep all application access filters, including explicit local service policy.
       return existing ? existing(args) : Boolean(args.req.user);
@@ -261,19 +312,20 @@ export function createRest<TUser extends TypedUser>(
     args: Parameters<Access>[0],
     p: Principal | undefined,
     existing: Access | undefined,
-    required?: readonly string[],
-    files?: readonly string[],
-  ) {
+    required: readonly string[] | undefined,
+    files: readonly string[] | undefined,
+    trash: boolean,
+  ): Promise<AccessResult> {
+    const wrapped = authenticated.getStore();
     const headers = args.req.headers;
-    // A Bearer request is judged only as its verified Xignet principal, never as a principal from another strategy.
-    const bearerRequest =
-      headers instanceof Headers &&
-      bearer(headers) &&
-      args.req.pathname !== new URL(options.resource).pathname;
-    if (!p && !bearerRequest)
+    const unwrappedBearer =
+      !wrapped && headers instanceof Headers && bearer(headers);
+    if (!p && !wrapped && !unwrappedBearer)
       return existing ? existing(args) : Boolean(args.req.user);
+    // A Bearer request is judged only as the principal the wrapper verified, never as a user from another strategy.
+    if (!p || (wrapped && principal({ user: wrapped.user }) !== p))
+      return false;
     if (
-      !p ||
       !required ||
       !files ||
       !hasAllScopes(p.identity, [...required, ...files]) ||
@@ -283,8 +335,15 @@ export function createRest<TUser extends TypedUser>(
     )
       return false;
     const result = await (existing ? existing(args) : Boolean(args.req.user));
-    // A plain `true` makes Payload serve any stored object by name; require a matching upload record.
-    return result === true ? { id: { exists: true } } : result;
+    // Payload's raw lookup sees soft-deleted rows; exclude them.
+    const live: Where = trash
+      ? { deletedAt: { exists: false } }
+      : { id: { exists: true } };
+    // A plain `true` makes Payload serve any stored object by name; require a matching live upload record.
+    if (result === true) return live;
+    if (result && typeof result === 'object' && !Array.isArray(result))
+      return { and: [result, live] };
+    return false;
   }
   return {
     async handle(
@@ -302,7 +361,7 @@ export function createRest<TUser extends TypedUser>(
       let user: TypedUser;
       try {
         user = await authenticate(request.headers, payload);
-        const required = route(request);
+        const required = route(request, payload);
         if (!required || !hasAllScopes(principal({ user })!.identity, required))
           throw new Refused(403);
       } catch (error) {
@@ -369,8 +428,7 @@ export function createRest<TUser extends TypedUser>(
             `REST file reads require an upload collection: ${slug}`,
           );
         const shadow =
-          policy.readFiles &&
-          (collection.endpoints || []).find(shadowsFileRoute);
+          policy.readFiles && fileRouteShadows(collection.endpoints || [])[0];
         if (shadow)
           throw new Error(
             `REST file reads conflict with a custom GET endpoint on ${slug}: ${shadow.path}`,
@@ -429,6 +487,7 @@ export function createRest<TUser extends TypedUser>(
               c.access?.read,
               rest.collections[c.slug]?.read,
               rest.collections[c.slug]?.readFiles,
+              Boolean(c.trash),
             ),
             create: guard(c.access?.create, rest.collections[c.slug]?.create),
             update: guard(c.access?.update, rest.collections[c.slug]?.update),
