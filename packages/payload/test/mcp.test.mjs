@@ -729,6 +729,30 @@ test('the MCP exemption follows the dispatch path, not the request URL', async (
       }),
   );
   assert.equal(served.status, 404);
+  // With trailingSlash the request URL ends in a slash too; the wrapper passes
+  // it to MCP, but the transport compares the slashless MCP path and answers 404.
+  const slashed = new Request(`${f.options.resource}/`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${await f.token()}`,
+      'content-type': 'application/json',
+      accept: 'application/json, text/event-stream',
+    },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+  });
+  const trailing = await f.xignet.rest(
+    slashed,
+    f.payload,
+    { path: `${mcp.pathname}/` },
+    (path) =>
+      handleEndpoints({
+        config: f.config,
+        path,
+        request: slashed,
+        payloadInstanceCacheKey: f.folder,
+      }),
+  );
+  assert.equal(trailing.status, 404);
 });
 
 test('wrapped MCP requests reach MCP authentication through Payload dispatch, and a shadowing handler is refused with a valid REST credential', async (t) => {

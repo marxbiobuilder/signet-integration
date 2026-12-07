@@ -1,4 +1,4 @@
-import { handleEndpoints } from 'payload';
+import { getPayload, handleEndpoints } from 'payload';
 import type { Payload, SanitizedConfig } from 'payload';
 import { formatAdminURL } from 'payload/shared';
 import type { XignetPayloadIntegration } from './types.js';
@@ -39,32 +39,31 @@ type RestContext = {
  * Payload REST handlers for `app/<api>/[...slug]/route.ts`, in place of
  * `@payloadcms/next/routes`. The dispatch path is built from the route params
  * the way `@payloadcms/next` builds it, and the same string is authorized by
- * `integration.rest` and routed by `handleEndpoints`. `HEAD` is authorized as
- * `HEAD` and answered from a `GET` without the body, because Payload 3.93 does
- * not route `HEAD` to the file handler.
+ * `integration.rest` and routed by `handleEndpoints`. The Payload instance is
+ * resolved the way `handleEndpoints` resolves it (same config and cache key),
+ * so the adapter inspects the instance that will dispatch. There is no `HEAD`
+ * export: as with `@payloadcms/next`, Next calls `GET` with the `HEAD` request.
  */
 export function createXignetRestHandlers(
   integration: XignetPayloadIntegration,
   options: {
     config: Promise<SanitizedConfig> | SanitizedConfig;
-    getPayload: () => Promise<Payload>;
     /** Passed to `handleEndpoints` when the app caches Payload under a key. */
     payloadInstanceCacheKey?: string;
   },
 ) {
-  const dispatch = async (
-    request: Request,
-    context: RestContext,
-    inner: Request,
-  ) => {
-    const [config, params, payload] = await Promise.all([
-      options.config,
+  const handler = async (request: Request, context: RestContext) => {
+    const [payload, params] = await Promise.all([
+      getPayload({
+        config: options.config,
+        cron: true,
+        key: options.payloadInstanceCacheKey,
+      }),
       context.params,
-      options.getPayload(),
     ]);
     const slug = params?.slug;
     const path = formatAdminURL({
-      apiRoute: config.routes.api,
+      apiRoute: payload.config.routes.api,
       path: slug?.length
         ? (`/${slug.map(encodeURIComponent).join('/')}` as const)
         : undefined,
@@ -74,27 +73,12 @@ export function createXignetRestHandlers(
         config: options.config,
         path: dispatched,
         payloadInstanceCacheKey: options.payloadInstanceCacheKey,
-        request: inner,
+        request,
       }),
     );
   };
-  const handler = (request: Request, context: RestContext) =>
-    dispatch(request, context, request);
   return {
     GET: handler,
-    HEAD: async (request: Request, context: RestContext) => {
-      const response = await dispatch(
-        request,
-        context,
-        new Request(request, { method: 'GET' }),
-      );
-      await response.body?.cancel();
-      return new Response(null, {
-        status: response.status,
-        statusText: response.statusText,
-        headers: response.headers,
-      });
-    },
     POST: handler,
     PATCH: handler,
     PUT: handler,

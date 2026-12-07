@@ -16,7 +16,7 @@ import type {
   TypedUser,
   Where,
 } from 'payload';
-import { sanitizeFilename } from 'payload/shared';
+import { formatAdminURL, sanitizeFilename } from 'payload/shared';
 import { match, parse } from 'path-to-regexp';
 import type { XignetPayloadOptions } from './types.js';
 
@@ -537,12 +537,21 @@ export function createRest<TUser extends TypedUser>(
       if (!bearer(request.headers)) return next(path);
       // Payload strips one trailing slash before matching (`stripTrailingSlash`),
       // and `formatAdminURL` adds one when NEXT_TRAILING_SLASH is set.
-      const routed =
-        path.length > 1 && path.endsWith('/') ? path.slice(0, -1) : path;
+      const strip = (p: string) =>
+        p.length > 1 && p.endsWith('/') ? p.slice(0, -1) : p;
+      const routed = strip(path);
+      // Payload removes its own API root (`routes.api` plus NEXT_BASE_PATH) before
+      // matching. If that is not the root taken from `resource`, the adapter would
+      // judge a different relative path, so nothing is admitted or exempted.
+      const mounted =
+        strip(
+          formatAdminURL({ apiRoute: payload.config.routes.api, path: '' }),
+        ) === apiRoot;
       // MCP owns its own Bearer validation and route policy when Payload will run
       // the Xignet MCP handler. No Bearer request may carry a method override:
       // Payload could dispatch another path.
       if (
+        mounted &&
         routed === mcpPathname &&
         !methodOverride(request.headers) &&
         mcpSelected(request.method, payload)
@@ -552,7 +561,7 @@ export function createRest<TUser extends TypedUser>(
       let user: TypedUser;
       try {
         user = await authenticate(request.headers, payload);
-        const required = route(request, payload, routed);
+        const required = mounted ? route(request, payload, routed) : undefined;
         if (!required || !hasAllScopes(principal({ user })!.identity, required))
           throw new Refused(403);
       } catch (error) {
@@ -649,16 +658,18 @@ export function createRest<TUser extends TypedUser>(
                         req,
                         isGraphQL,
                       }) => {
-                        if (!bearer(headers) || isGraphQL)
-                          return { user: null };
+                        if (!bearer(headers)) return { user: null };
                         // A request the wrapper admitted keeps its verified user, even on
-                        // the MCP path when a custom handler (not Xignet MCP) answers it.
+                        // the MCP path when a custom handler (not Xignet MCP) answers it,
+                        // and even when Payload's URL-based `isGraphQL` flag is set by a
+                        // rewrite: the wrapper authorized the path Payload dispatches.
                         const current = authenticated.getStore();
                         if (
                           current &&
                           current.authorization === headers.get('authorization')
                         )
                           return { user: current.user };
+                        if (isGraphQL) return { user: null };
                         // The wrapper decided this request goes to the MCP handler.
                         if (mcpDispatch.getStore()) return { user: null };
                         // Outside the wrapper only the request URL is known.

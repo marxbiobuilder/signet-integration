@@ -768,6 +768,33 @@ test('upload file bytes need readFiles, a single safe filename and the collectio
     },
   );
 
+  await t.test(
+    'a GraphQL request URL does not drop the principal the wrapper verified',
+    async () => {
+      // Payload sets isGraphQL from Request.url; the wrapper authorized the REST
+      // path Payload will dispatch, so the verified principal must still apply.
+      const request = new Request('https://cms.example.test/api/graphql', {
+        headers: {
+          authorization: `Bearer ${await f.sign({ scope: 'cms:access cms:read cms:files' })}`,
+        },
+      });
+      const response = await f.integration.rest(
+        request,
+        f.payload,
+        { path: '/api/assets/file/shared%20file.txt' },
+        (path) =>
+          handleEndpoints({
+            config: f.config,
+            path,
+            request,
+            payloadInstanceCacheKey: f.dir,
+          }),
+      );
+      assert.equal(response.status, 200);
+      assert.equal(await response.text(), 'shared bytes');
+    },
+  );
+
   await t.test('a missing dispatch path is a programming error', async () => {
     const next = async () => new Response(null, { status: 204 });
     for (const headers of [{ authorization: `Bearer ${token}` }, {}])
@@ -788,7 +815,6 @@ test('upload file bytes need readFiles, a single safe filename and the collectio
     async () => {
       const handlers = createXignetRestHandlers(f.integration, {
         config: f.config,
-        getPayload: async () => f.payload,
         payloadInstanceCacheKey: f.dir,
       });
       const filesOnly = await f.sign({
@@ -824,24 +850,9 @@ test('upload file bytes need readFiles, a single safe filename and the collectio
           .status,
         200,
       );
-      // HEAD is authorized as HEAD and answered from GET without the body.
-      const head = await handlers.HEAD(
-        new Request(
-          'https://cms.example.test/api/assets/file/shared%20file.txt',
-          {
-            method: 'HEAD',
-            headers: { authorization: `Bearer ${filesOnly}` },
-          },
-        ),
-        {
-          params: Promise.resolve({
-            slug: ['assets', 'file', 'shared file.txt'],
-          }),
-        },
-      );
-      assert.equal(head.status, 200);
-      assert.equal(head.headers.get('content-length'), '12');
-      assert.equal(await head.text(), '');
+      // No HEAD export: Next calls GET with the HEAD request, and Payload's own
+      // HEAD dispatch (custom HEAD endpoints) is kept, as with @payloadcms/next.
+      assert.equal(handlers.HEAD, undefined);
       const env = (name, value, run) => async () => {
         const before = process.env[name];
         process.env[name] = value;
@@ -869,6 +880,33 @@ test('upload file bytes need readFiles, a single safe filename and the collectio
         assert.ok(
           await adapterDenied(
             await call('/api/sync/file/status/', rule, filesOnly),
+          ),
+        );
+      })();
+      // A basePath equal to the API route nests Payload's root at /api/api; the
+      // adapter's /api prefix would match, so the mount check must refuse it.
+      await env('NEXT_BASE_PATH', '/api', async () => {
+        // Without the check the adapter would grant this rule by its /api prefix
+        // while Payload, rooted at /api/api, routes something else (here: nothing).
+        assert.ok(
+          await adapterDenied(await f.request('/sync/file/status', token)),
+        );
+        assert.ok(
+          await adapterDenied(
+            await call(
+              '/api/api/assets/file/shared%20file.txt',
+              ['assets', 'file', 'shared file.txt'],
+              filesOnly,
+            ),
+          ),
+        );
+        assert.ok(
+          await adapterDenied(
+            await call(
+              '/api/api/sync/file/status',
+              ['sync', 'file', 'status'],
+              token,
+            ),
           ),
         );
       })();
