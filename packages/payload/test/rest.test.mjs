@@ -892,6 +892,9 @@ test('upload file bytes need readFiles, a single safe filename and the collectio
         '/assets/file/shar%65d%20file.txt',
         '/assets/file/shared+file.txt',
         '/assets/file/shared%20file%2Etxt',
+        // Next strips this marker from the segment before Payload sees it.
+        '/assets/file/_NEXTSEP_shared%20file.txt',
+        '/_NEXTSEP_assets/file/shared%20file.txt',
       ])
         assert.ok(await adapterDenied(await f.request(path, token)), path);
       assert.equal(

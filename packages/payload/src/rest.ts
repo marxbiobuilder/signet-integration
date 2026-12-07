@@ -111,10 +111,13 @@ function mandatoryPrefix(pattern: string): string {
 /**
  * `@payloadcms/next` dispatches a path it rebuilds from Next's decoded segments
  * with `encodeURIComponent`. Accept only paths already in that spelling, so the
- * adapter and Payload match the same text.
+ * adapter and Payload match the same text. Next also strips its internal
+ * `_NEXTSEP_` marker from the start of each catch-all segment
+ * (`stripParameterSeparators`), so a segment starting with it is refused too.
  */
 function canonicalPath(path: string): boolean {
   return path.split('/').every((segment) => {
+    if (segment.startsWith('_NEXTSEP_')) return false;
     try {
       return encodeURIComponent(decodeURIComponent(segment)) === segment;
     } catch {
