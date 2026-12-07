@@ -331,8 +331,9 @@ export function createRest<TUser extends TypedUser>(
     if (!path.startsWith(`${root}/`)) return;
     const relative = path.slice(root.length);
     if (!canonicalPath(relative)) return;
-    // Payload rebuilds the URL (and can change the pathname) for a POST with a GET
-    // override, so Bearer requests may not carry override headers at all.
+    // Payload re-dispatches a POST with a GET override as a GET whose query comes
+    // from the body, so the method and query it runs differ from the authorized
+    // ones. Bearer requests may not carry override headers at all.
     if (methodOverride(request.headers)) return;
     const method = request.method;
     const plain = !/%|\\|\/\//.test(path);
@@ -549,7 +550,7 @@ export function createRest<TUser extends TypedUser>(
         ) === apiRoot;
       // MCP owns its own Bearer validation and route policy when Payload will run
       // the Xignet MCP handler. No Bearer request may carry a method override:
-      // Payload could dispatch another path.
+      // Payload would run a different method and query than the one authorized.
       if (
         mounted &&
         routed === mcpPathname &&

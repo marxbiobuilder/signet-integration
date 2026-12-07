@@ -174,7 +174,13 @@ async function fixture(t, legacyAPIKeys = false) {
         trash: true,
         versions: { drafts: true },
         upload: { staticDir: `${dir}/bin`, mimeTypes: ['text/plain'] },
-        access: { read: () => true, delete: () => true, update: () => true },
+        // A query result for services: the trash filter must be combined with it.
+        access: {
+          read: ({ req }) =>
+            isXignetService(req) ? { name: { equals: 'binned' } } : true,
+          delete: () => true,
+          update: () => true,
+        },
         fields: [{ name: 'name', type: 'text', required: true }],
       },
       {
