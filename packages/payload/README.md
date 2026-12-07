@@ -184,9 +184,9 @@ REST is opt-in and shares the CMS `resource` audience with MCP, normally `https:
 - Bearer requests carrying `X-HTTP-Method-Override` or `X-Payload-HTTP-Method-Override` are refused on every route, including the MCP resource path. Payload rebuilds the request URL for a `POST` with a `GET` override, so the path it dispatches can differ from the one authorized.
 - REST collection slugs starting with `globals` are a configuration error, because Payload routes those paths to globals or root endpoints.
 - `Range`, the `prefix` query and the storage adapter's response pass through unchanged. Signed redirects, direct provider URLs and shared caches in front of the CMS have their own access and expiry rules.
-- Payload 3.93 only routes `GET` for files. The adapter authorizes `HEAD`; to serve it, export `HEAD` explicitly, wrap it with `integration.rest` like the other methods and answer it from a `GET` without the body. Next.js's implicit `HEAD` calls the `GET` export with a `HEAD` request, which Payload does not route to the file handler. Any `path` passed to `handleEndpoints` must come from the same request URL the wrapper saw, as `@payloadcms/next` does.
-- `@payloadcms/next` dispatches a path it rebuilds from Next's decoded segments with `encodeURIComponent`. The adapter therefore authorizes a Bearer request only when its path after the API root is already in that spelling (each segment equals `encodeURIComponent(decodeURIComponent(segment))`), so the adapter and Payload match the same text. Other spellings, such as `%65` for `e`, `%2E` for `.` or a literal `+`, are refused. Payload's own upload URLs and `encodeURIComponent`-built paths are unaffected. Next also strips its internal `_NEXTSEP_` marker from the start of each catch-all segment before Payload sees it, so a segment starting with `_NEXTSEP_` is refused.
-- Mount and slash settings: the adapter authorizes only request paths under the API root taken from `resource` (its pathname without the trailing `/mcp`), and native REST grants do not cover slash-ending paths. Deployments with a Next `basePath` are not covered by the tests: check that `Request.url`'s pathname, as your route handler receives it, starts with that API root. `trailingSlash: true` is not supported for Bearer REST requests, because Next redirects native routes to slash-ending URLs that the adapter refuses.
+- Payload 3.93 only routes `GET` for files. The adapter authorizes `HEAD`; to serve it, export `HEAD` explicitly, wrap it with `integration.rest` like the other methods and answer it from a `GET` without the body. Next.js's implicit `HEAD` calls the `GET` export with a `HEAD` request, which Payload does not route to the file handler. `createXignetRestHandlers` exports such a `HEAD`; a hand-written one passes the same dispatch path as its `GET`.
+- The adapter authorizes the dispatch path, the exact `path` that `handleEndpoints` will route, never `Request.url`: a rewrite, `basePath` or Next's parameter cleanup can make the two differ. It accepts a path after the API root only in the spelling `@payloadcms/next` builds (each segment equals `encodeURIComponent(decodeURIComponent(segment))`) and with no empty segment. Other spellings, such as `%65` for `e`, `%2E` for `.` or a literal `+`, are refused. Payload's own upload URLs and `encodeURIComponent`-built paths are unaffected.
+- Mount and slash settings: the API root is `resource`'s pathname without the trailing `/mcp`, and the plugin requires that pathname to equal `routes.api + '/mcp'`. A Next `basePath` is not supported for Bearer REST: Payload's `formatAdminURL` adds `NEXT_BASE_PATH` to the dispatch path, which then falls outside the API root and is refused. Like Payload, the adapter strips one trailing slash before matching, so `trailingSlash: true` works; exact rules cannot end with `/`. The MCP resource path skips the adapter only when the dispatch path is the MCP path; Payload MCP's transport (`mcp-handler`) then compares the request URL with the MCP path itself and answers 404 when they differ.
 
 ```ts
 const integration = xignetPlugin({
@@ -203,7 +203,22 @@ const integration = xignetPlugin({
 })
 ```
 
-**Wrap every Payload REST HTTP method** with `integration.rest(request, payload, () => originalHandler(request, context))`. This boundary is required: Payload catches strategy exceptions and otherwise may continue as anonymous. The wrapper rejects an invalid Bearer token before dispatch, independently of any cookie. It carries the verified principal through the request's async context, so authentication cannot silently fall back after a second lookup. MCP keeps its existing endpoint validation. Browser cookie requests and transitional API-key requests retain normal Payload behavior. Other custom HTTP/GraphQL entry points must not reuse REST credentials.
+**Wrap every Payload REST HTTP method.** In a Next.js App Router project, replace the `@payloadcms/next/routes` REST exports with the SDK helper, which builds the dispatch path from the route params as `@payloadcms/next` does and hands the same string to the adapter and to `handleEndpoints`:
+
+```ts
+// app/(payload)/api/[...slug]/route.ts
+import config from '@payload-config';
+import { getPayload } from 'payload';
+import { createXignetRestHandlers } from '@xignet/payload/next';
+import { integration } from '@/xignet';
+
+export const { GET, HEAD, POST, PATCH, PUT, DELETE, OPTIONS } = createXignetRestHandlers(integration, {
+  config,
+  getPayload: () => getPayload({ config }),
+});
+```
+
+The helper does not add `@payloadcms/next`'s `/og` image endpoint. Other frameworks call `integration.rest(request, payload, { path }, (path) => handleEndpoints({ config, path, request }))`, where `path` is the pathname Payload will route; the adapter authorizes it and passes it back. The argument is required. Do not pass `new URL(request.url).pathname` while `next` calls a `@payloadcms/next/routes` handler: that handler rebuilds its own path from the params and ignores the one the adapter authorized. This boundary is required: Payload catches strategy exceptions and otherwise may continue as anonymous. The wrapper rejects an invalid Bearer token before dispatch, independently of any cookie. It carries the verified principal through the request's async context, so authentication cannot silently fall back after a second lookup. MCP keeps its existing endpoint validation. Browser cookie requests and transitional API-key requests retain normal Payload behavior. Other custom HTTP/GraphQL entry points must not reuse REST credentials.
 
 Human subjects resolve through the managed local binding and eligibility policy on every request. Services must have the reserved `service:` subject equal to `client_id` and match the local `rest.services` allowlist. Their principal has collection `xignet-services` and no human role, password or session; this is an in-memory principal, not a new database collection. Existing collection/global access control is preserved. Where appropriate, explicitly allow `isXignetService(req)` in the application's **content** access policy; the adapter still caps access to configured operation scopes. Never add this exception to user management or admin access. Field access rules also remain in force.
 

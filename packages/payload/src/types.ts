@@ -83,11 +83,16 @@ export interface XignetPayloadOptions<
 
 export interface XignetPayloadIntegration {
   readonly loginEnabled: boolean;
-  /** Wrap every Payload REST method to reject Bearer failures before dispatch. */
+  /**
+   * Wrap every Payload REST method to reject Bearer failures before dispatch.
+   * `dispatch.path` is the pathname Payload will route (the `path` given to
+   * `handleEndpoints`); the adapter authorizes it and passes it back to `next`.
+   */
   rest(
     request: Request,
     payload: Payload,
-    next: () => Promise<Response>,
+    dispatch: { readonly path: string },
+    next: (path: string) => Promise<Response>,
   ): Promise<Response>;
   plugin(): Plugin;
   /** HTTP metadata response; mount at the resource's well-known path. */

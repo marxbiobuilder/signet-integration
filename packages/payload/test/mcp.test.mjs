@@ -626,6 +626,7 @@ test('the MCP path skips the REST adapter only when Payload runs the Xignet MCP 
         headers: { authorization: `Bearer ${await f.token()}` },
       }),
       f.payload,
+      { path: new URL(f.options.resource).pathname },
       async () => {
         reached = true;
         return new Response(null, { status: 204 });
@@ -670,6 +671,66 @@ test('the MCP path skips the REST adapter only when Payload runs the Xignet MCP 
     });
 });
 
+test('the MCP exemption follows the dispatch path, not the request URL', async (t) => {
+  const f = await fixture(t);
+  const mcp = new URL(f.options.resource);
+  const elsewhere = new URL(mcp.pathname.replace(/\/mcp$/, '/posts'), mcp);
+  const call = async (url, path) => {
+    let reached = false;
+    const response = await f.xignet.rest(
+      new Request(url, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${await f.token()}` },
+      }),
+      f.payload,
+      { path },
+      async (dispatched) => {
+        reached = dispatched;
+        return new Response(null, { status: 204 });
+      },
+    );
+    return { reached, status: response.status };
+  };
+  // Payload will dispatch to MCP: the MCP handler applies its own policy.
+  assert.deepEqual(await call(elsewhere, mcp.pathname), {
+    reached: mcp.pathname,
+    status: 204,
+  });
+  // Payload strips one trailing slash before matching, so this is still MCP.
+  assert.deepEqual(await call(elsewhere, `${mcp.pathname}/`), {
+    reached: `${mcp.pathname}/`,
+    status: 204,
+  });
+  // The URL is the MCP resource, but Payload will run another handler.
+  const other = await call(mcp, elsewhere.pathname);
+  assert.equal(other.reached, false);
+  assert.notEqual(other.status, 204);
+  // Real dispatch from another URL reaches Payload MCP, whose transport
+  // (mcp-handler) compares the request URL with the MCP path and answers 404.
+  const request = new Request(elsewhere, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${await f.token()}`,
+      'content-type': 'application/json',
+      accept: 'application/json, text/event-stream',
+    },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+  });
+  const served = await f.xignet.rest(
+    request,
+    f.payload,
+    { path: mcp.pathname },
+    (path) =>
+      handleEndpoints({
+        config: f.config,
+        path,
+        request,
+        payloadInstanceCacheKey: f.folder,
+      }),
+  );
+  assert.equal(served.status, 404);
+});
+
 test('wrapped MCP requests reach MCP authentication through Payload dispatch, and a shadowing handler is refused with a valid REST credential', async (t) => {
   const send = (f, token) => {
     const request = new Request(f.options.resource, {
@@ -681,9 +742,11 @@ test('wrapped MCP requests reach MCP authentication through Payload dispatch, an
       },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
     });
-    return f.xignet.rest(request, f.payload, () =>
+    const dispatch = { path: new URL(request.url).pathname };
+    return f.xignet.rest(request, f.payload, dispatch, (path) =>
       handleEndpoints({
         config: f.config,
+        path,
         request,
         payloadInstanceCacheKey: f.folder,
       }),

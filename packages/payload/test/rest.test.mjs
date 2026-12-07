@@ -11,6 +11,7 @@ import { sqliteAdapter } from '@payloadcms/db-sqlite';
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { createXignetPayload } from '../dist/v3.js';
 import { isXignetService } from '../dist/plugin.js';
+import { createXignetRestHandlers } from '../dist/next.js';
 
 async function fixture(t, legacyAPIKeys = false) {
   const dir = await mkdtemp(join(tmpdir(), 'xignet-rest-'));
@@ -324,7 +325,14 @@ async function fixture(t, legacyAPIKeys = false) {
     })
       .setProtectedHeader({ alg: 'RS256', kid: 'rest' })
       .sign(keys.privateKey);
-  async function request(path, token, method = 'GET', data, headers = {}) {
+  async function request(
+    path,
+    token,
+    method = 'GET',
+    data,
+    headers = {},
+    dispatchPath = `/api${path.split('?')[0]}`,
+  ) {
     const req = new Request(`${origin}/api${path}`, {
       method,
       headers: {
@@ -338,8 +346,13 @@ async function fixture(t, legacyAPIKeys = false) {
         ? { body: data instanceof FormData ? data : JSON.stringify(data) }
         : {}),
     });
-    return integration.rest(req, payload, () =>
-      handleEndpoints({ config, request: req, payloadInstanceCacheKey: dir }),
+    return integration.rest(req, payload, { path: dispatchPath }, (routed) =>
+      handleEndpoints({
+        config,
+        path: routed,
+        request: req,
+        payloadInstanceCacheKey: dir,
+      }),
     );
   }
   return {
@@ -623,15 +636,22 @@ test('upload file bytes need readFiles, a single safe filename and the collectio
       headers: { authorization: `Bearer ${token}` },
     });
     // The app answers HEAD from a GET without the body, as the README describes.
-    const allowed = await f.integration.rest(head, f.payload, async () => {
-      const get = await handleEndpoints({
-        config: f.config,
-        request: new Request(head, { method: 'GET' }),
-        payloadInstanceCacheKey: f.dir,
-      });
-      await get.body?.cancel();
-      return new Response(null, { status: get.status, headers: get.headers });
-    });
+    const dispatch = { path: new URL(url).pathname };
+    const allowed = await f.integration.rest(
+      head,
+      f.payload,
+      dispatch,
+      async (path) => {
+        const get = await handleEndpoints({
+          config: f.config,
+          path,
+          request: new Request(head, { method: 'GET' }),
+          payloadInstanceCacheKey: f.dir,
+        });
+        await get.body?.cancel();
+        return new Response(null, { status: get.status, headers: get.headers });
+      },
+    );
     assert.equal(allowed.status, 200);
     assert.equal(allowed.headers.get('content-length'), '12');
     const denied = await f.integration.rest(
@@ -642,6 +662,7 @@ test('upload file bytes need readFiles, a single safe filename and the collectio
         },
       }),
       f.payload,
+      dispatch,
       async () => new Response(null, { status: 204 }),
     );
     assert.equal(denied.status, 403);
@@ -686,12 +707,185 @@ test('upload file bytes need readFiles, a single safe filename and the collectio
       '/assets/file/a%7Fb.txt',
       '/assets/file/shared%2520file.txt',
       '/assets/file/%E0%A4%A',
-      '/assets/file/shared%20file.txt/',
+      '/assets/file/shared%20file.txt//',
+      '/assets//file/shared%20file.txt',
       '/assets/file/a/b.txt',
       '/assets%2Ffile/shared%20file.txt',
     ])
       assert.ok(await adapterDenied(await f.request(path, token)), path);
   });
+
+  await t.test(
+    'the dispatch path is authorized, not the request URL',
+    async () => {
+      const filesOnly = await f.sign({
+        scope: 'cms:access cms:read cms:files',
+      });
+      // The URL names a readable file, but Payload will run the cms:sync handler.
+      assert.ok(
+        await adapterDenied(
+          await f.request(
+            '/assets/file/shared%20file.txt',
+            filesOnly,
+            'GET',
+            undefined,
+            {},
+            '/api/sync/file/status',
+          ),
+        ),
+      );
+      // The URL needs cms:sync, but Payload will serve the readable file.
+      const served = await f.request(
+        '/sync/file/status',
+        filesOnly,
+        'GET',
+        undefined,
+        {},
+        '/api/assets/file/shared%20file.txt',
+      );
+      assert.equal(served.status, 200);
+      assert.equal(await served.text(), 'shared bytes');
+      // One trailing slash is authorized as the path Payload matches after stripping it.
+      const file = await f.request(
+        '/assets/file/shared%20file.txt/',
+        filesOnly,
+      );
+      assert.equal(file.status, 200);
+      assert.equal(await file.text(), 'shared bytes');
+      assert.ok(
+        await adapterDenied(
+          await f.request(
+            '/assets/file/shared%20file.txt/',
+            await f.sign({ scope: 'cms:access cms:read' }),
+          ),
+        ),
+      );
+      const slash = await f.request('/sync/file/status/', token);
+      assert.equal(slash.status, 200);
+      assert.ok(
+        await adapterDenied(await f.request('/sync/file/status/', filesOnly)),
+      );
+    },
+  );
+
+  await t.test('a missing dispatch path is a programming error', async () => {
+    const next = async () => new Response(null, { status: 204 });
+    for (const headers of [{ authorization: `Bearer ${token}` }, {}])
+      for (const dispatch of [undefined, {}, { path: 'api/assets' }])
+        await assert.rejects(
+          f.integration.rest(
+            new Request('https://cms.example.test/api/assets', { headers }),
+            f.payload,
+            dispatch,
+            next,
+          ),
+          TypeError,
+        );
+  });
+
+  await t.test(
+    'the Next.js REST helper dispatches the params path',
+    async () => {
+      const handlers = createXignetRestHandlers(f.integration, {
+        config: f.config,
+        getPayload: async () => f.payload,
+        payloadInstanceCacheKey: f.dir,
+      });
+      const filesOnly = await f.sign({
+        scope: 'cms:access cms:read cms:files',
+      });
+      const call = (url, slug, bearer) =>
+        handlers.GET(
+          new Request(`https://cms.example.test${url}`, {
+            headers: { authorization: `Bearer ${bearer}` },
+          }),
+          { params: Promise.resolve({ slug }) },
+        );
+      // Next hands the handler decoded segments; the helper re-encodes them.
+      const served = await call(
+        '/api/assets/file/shared%20file.txt',
+        ['assets', 'file', 'shared file.txt'],
+        filesOnly,
+      );
+      assert.equal(served.status, 200);
+      assert.equal(await served.text(), 'shared bytes');
+      // A rewrite that keeps the URL but routes to another handler is judged by the params.
+      assert.ok(
+        await adapterDenied(
+          await call(
+            '/api/assets/file/shared%20file.txt',
+            ['sync', 'file', 'status'],
+            filesOnly,
+          ),
+        ),
+      );
+      assert.equal(
+        (await call('/api/elsewhere', ['sync', 'file', 'status'], token))
+          .status,
+        200,
+      );
+      // HEAD is authorized as HEAD and answered from GET without the body.
+      const head = await handlers.HEAD(
+        new Request(
+          'https://cms.example.test/api/assets/file/shared%20file.txt',
+          {
+            method: 'HEAD',
+            headers: { authorization: `Bearer ${filesOnly}` },
+          },
+        ),
+        {
+          params: Promise.resolve({
+            slug: ['assets', 'file', 'shared file.txt'],
+          }),
+        },
+      );
+      assert.equal(head.status, 200);
+      assert.equal(head.headers.get('content-length'), '12');
+      assert.equal(await head.text(), '');
+      const env = (name, value, run) => async () => {
+        const before = process.env[name];
+        process.env[name] = value;
+        try {
+          await run();
+        } finally {
+          if (before === undefined) delete process.env[name];
+          else process.env[name] = before;
+        }
+      };
+      // formatAdminURL adds a trailing slash; Payload and the adapter both strip it.
+      await env('NEXT_TRAILING_SLASH', 'true', async () => {
+        const file = await call(
+          '/api/assets/file/shared%20file.txt/',
+          ['assets', 'file', 'shared file.txt'],
+          filesOnly,
+        );
+        assert.equal(file.status, 200);
+        assert.equal(await file.text(), 'shared bytes');
+        const rule = ['sync', 'file', 'status'];
+        assert.equal(
+          (await call('/api/sync/file/status/', rule, token)).status,
+          200,
+        );
+        assert.ok(
+          await adapterDenied(
+            await call('/api/sync/file/status/', rule, filesOnly),
+          ),
+        );
+      })();
+      // basePath puts the dispatch path outside the API root: refused, never served.
+      await env('NEXT_BASE_PATH', '/base', async () => {
+        assert.ok(
+          await adapterDenied(
+            await call(
+              '/base/api/assets/file/shared%20file.txt',
+              ['assets', 'file', 'shared file.txt'],
+              filesOnly,
+            ),
+          ),
+        );
+      })();
+    },
+  );
 
   await t.test('other methods stay closed', async () => {
     for (const [method, headers] of [
@@ -729,6 +923,7 @@ test('upload file bytes need readFiles, a single safe filename and the collectio
           body: JSON.stringify({ fallbackLocale: 'en' }),
         }),
         f.payload,
+        { path: '/api/mcp' },
         async () => {
           reached = true;
           return new Response(null, { status: 204 });
@@ -853,14 +1048,21 @@ test('upload file bytes need readFiles, a single safe filename and the collectio
       const request = new Request(url, {
         headers: { authorization: `Bearer ${token}` },
       });
-      const response = await f.integration.rest(request, f.payload, () =>
-        handleEndpoints({
-          config: f.config,
-          request,
-          // @payloadcms/next re-encodes each decoded slug segment.
-          path: `/api/assets/file/${encodeURIComponent('shared file.txt')}`,
-          payloadInstanceCacheKey: f.dir,
-        }),
+      // @payloadcms/next re-encodes each decoded slug segment.
+      const dispatch = {
+        path: `/api/assets/file/${encodeURIComponent('shared file.txt')}`,
+      };
+      const response = await f.integration.rest(
+        request,
+        f.payload,
+        dispatch,
+        (path) =>
+          handleEndpoints({
+            config: f.config,
+            request,
+            path,
+            payloadInstanceCacheKey: f.dir,
+          }),
       );
       assert.equal(response.status, 200);
       assert.equal(await response.text(), 'shared bytes');
@@ -892,9 +1094,6 @@ test('upload file bytes need readFiles, a single safe filename and the collectio
         '/assets/file/shar%65d%20file.txt',
         '/assets/file/shared+file.txt',
         '/assets/file/shared%20file%2Etxt',
-        // Next strips this marker from the segment before Payload sees it.
-        '/assets/file/_NEXTSEP_shared%20file.txt',
-        '/_NEXTSEP_assets/file/shared%20file.txt',
       ])
         assert.ok(await adapterDenied(await f.request(path, token)), path);
       assert.equal(
@@ -979,12 +1178,15 @@ test('upload file bytes need readFiles, a single safe filename and the collectio
     async () => {
       const url = 'https://cms.example.test/api/images/file/picture.txt';
       const other = await f.sign({ jti: 'other' });
+      const dispatch = { path: new URL(url).pathname };
       const response = await f.integration.rest(
         new Request(url, { headers: { authorization: `Bearer ${token}` } }),
         f.payload,
-        () =>
+        dispatch,
+        (path) =>
           handleEndpoints({
             config: f.config,
+            path,
             // The inner request no longer carries the verified token.
             request: new Request(url, {
               headers: { authorization: `Bearer ${other}` },
@@ -996,9 +1198,11 @@ test('upload file bytes need readFiles, a single safe filename and the collectio
       const unauthenticated = await f.integration.rest(
         new Request(url, { headers: { authorization: `Bearer ${token}` } }),
         f.payload,
-        () =>
+        dispatch,
+        (path) =>
           handleEndpoints({
             config: f.config,
+            path,
             request: new Request(url),
             payloadInstanceCacheKey: f.dir,
           }),
@@ -1308,6 +1512,22 @@ test('readFiles is rejected without a read policy or on a non-upload collection'
       ],
     },
   });
+  // Payload strips a trailing slash, so `/x/` would be a second key for `/x`.
+  for (const path of ['/sync/status/', '/sync//status', '/'])
+    assert.throws(
+      () =>
+        createXignetPayload({
+          ...base,
+          rest: {
+            enabled: true,
+            admissionScopes: ['cms:access'],
+            collections: {},
+            endpoints: [{ path, method: 'GET', scopes: ['cms:sync'] }],
+          },
+        }),
+      /requires an exact path and method/,
+      path,
+    );
   // The MCP path belongs to the MCP handler and its own policy.
   assert.throws(
     () =>

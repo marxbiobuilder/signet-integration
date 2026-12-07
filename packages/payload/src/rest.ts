@@ -109,15 +109,13 @@ function mandatoryPrefix(pattern: string): string {
   }
 }
 /**
- * `@payloadcms/next` dispatches a path it rebuilds from Next's decoded segments
- * with `encodeURIComponent`. Accept only paths already in that spelling, so the
- * adapter and Payload match the same text. Next also strips its internal
- * `_NEXTSEP_` marker from the start of each catch-all segment
- * (`stripParameterSeparators`), so a segment starting with it is refused too.
+ * The dispatch path is built like `@payloadcms/next` builds it: each decoded
+ * segment re-encoded with `encodeURIComponent`. Accept only that spelling, and
+ * no empty segment. The caller strips one trailing slash first, as Payload does.
  */
 function canonicalPath(path: string): boolean {
-  return path.split('/').every((segment) => {
-    if (segment.startsWith('_NEXTSEP_')) return false;
+  return path.split('/').every((segment, index) => {
+    if (index > 0 && segment === '') return false;
     try {
       return encodeURIComponent(decodeURIComponent(segment)) === segment;
     } catch {
@@ -230,6 +228,8 @@ export function createRest<TUser extends TypedUser>(
     authorization: string;
     user: TypedUser;
   }>();
+  /** Set while the wrapper hands a Bearer request to the Xignet MCP handler. */
+  const mcpDispatch = new AsyncLocalStorage<true>();
   // Snapshot authorization policy; caller mutation must not expand active grants.
   const rest: RestOptions | undefined =
     options.rest && JSON.parse(JSON.stringify(options.rest));
@@ -277,7 +277,7 @@ export function createRest<TUser extends TypedUser>(
         throw new Error('REST file reads apply only to upload collections');
     for (const endpoint of rest.endpoints ?? []) {
       if (
-        !/^\/[a-zA-Z0-9/_-]+$/.test(endpoint.path) ||
+        !/^(?:\/[a-zA-Z0-9_-]+)+$/.test(endpoint.path) ||
         !['GET', 'POST'].includes(endpoint.method)
       )
         throw new Error(
@@ -324,9 +324,9 @@ export function createRest<TUser extends TypedUser>(
   function route(
     request: Request,
     payload: Payload,
+    path: string,
   ): readonly string[] | undefined {
     if (!rest) return;
-    const path = new URL(request.url).pathname;
     const root = apiRoot;
     if (!path.startsWith(`${root}/`)) return;
     const relative = path.slice(root.length);
@@ -526,23 +526,33 @@ export function createRest<TUser extends TypedUser>(
     async handle(
       request: Request,
       payload: Payload,
-      next: () => Promise<Response>,
+      dispatch: { readonly path: string },
+      next: (path: string) => Promise<Response>,
     ): Promise<Response> {
+      // Authorize the path Payload will dispatch, never `request.url`: a rewrite or
+      // framework parameter cleanup can make the two differ.
+      const path = dispatch?.path;
+      if (typeof path !== 'string' || !path.startsWith('/'))
+        throw new TypeError('integration.rest requires the dispatch path');
+      if (!bearer(request.headers)) return next(path);
+      // Payload strips one trailing slash before matching (`stripTrailingSlash`),
+      // and `formatAdminURL` adds one when NEXT_TRAILING_SLASH is set.
+      const routed =
+        path.length > 1 && path.endsWith('/') ? path.slice(0, -1) : path;
       // MCP owns its own Bearer validation and route policy when Payload will run
       // the Xignet MCP handler. No Bearer request may carry a method override:
       // Payload could dispatch another path.
       if (
-        !bearer(request.headers) ||
-        (new URL(request.url).pathname === mcpPathname &&
-          !methodOverride(request.headers) &&
-          mcpSelected(request.method, payload))
+        routed === mcpPathname &&
+        !methodOverride(request.headers) &&
+        mcpSelected(request.method, payload)
       )
-        return next();
+        return mcpDispatch.run(true, () => next(path));
       const requestId = randomUUID();
       let user: TypedUser;
       try {
         user = await authenticate(request.headers, payload);
-        const required = route(request, payload);
+        const required = route(request, payload, routed);
         if (!required || !hasAllScopes(principal({ user })!.identity, required))
           throw new Refused(403);
       } catch (error) {
@@ -582,7 +592,7 @@ export function createRest<TUser extends TypedUser>(
       }
       const response = await authenticated.run(
         { authorization: request.headers.get('authorization')!, user },
-        next,
+        () => next(path),
       );
       payload.logger.info({
         event: 'xignet_rest_request',
@@ -649,7 +659,10 @@ export function createRest<TUser extends TypedUser>(
                           current.authorization === headers.get('authorization')
                         )
                           return { user: current.user };
-                        if (req && req.pathname === mcpPathname)
+                        // The wrapper decided this request goes to the MCP handler.
+                        if (mcpDispatch.getStore()) return { user: null };
+                        // Outside the wrapper only the request URL is known.
+                        if (!current && req && req.pathname === mcpPathname)
                           return { user: null };
                         try {
                           return { user: await authenticate(headers, payload) };
