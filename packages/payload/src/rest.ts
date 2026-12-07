@@ -566,7 +566,10 @@ export function createRest<TUser extends TypedUser>(
           strip(
             formatAdminURL({
               apiRoute: payload.config.routes.api,
-              path: `/${payload.config.routes.graphQL.replace(/^\//, '')}`,
+              // Same call Payload makes in createPayloadRequest, with the value as configured.
+              path: payload.config.routes.graphQL as Parameters<
+                typeof formatAdminURL
+              >[0]['path'],
             }),
           );
       const requestId = randomUUID();

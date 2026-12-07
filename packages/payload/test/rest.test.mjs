@@ -831,6 +831,26 @@ test('upload file bytes need readFiles, a single safe filename and the collectio
         async () => new Response(null, { status: 204 }),
       );
       assert.equal(admitted.status, 204);
+
+      // The GraphQL path is built exactly as Payload builds it, so route values
+      // Payload does not treat as this URL are not refused either.
+      for (const graphQL of ['graphql', undefined]) {
+        const custom = Object.create(f.payload, {
+          config: {
+            value: {
+              ...f.payload.config,
+              routes: { ...f.payload.config.routes, graphQL },
+            },
+          },
+        });
+        const response = await f.integration.rest(
+          new Request(request.url, { headers: request.headers }),
+          custom,
+          { path: '/api/assets/file/shared%20file.txt' },
+          async () => new Response(null, { status: 204 }),
+        );
+        assert.equal(response.status, 204, String(graphQL));
+      }
     },
   );
 
