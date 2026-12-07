@@ -557,11 +557,24 @@ export function createRest<TUser extends TypedUser>(
         mcpSelected(request.method, payload)
       )
         return mcpDispatch.run(true, () => next(path));
+      // Payload classifies the request as GraphQL from `request.url`, not from the
+      // dispatch path, and changes REST behavior (no joins) when it does. A rewrite
+      // from the GraphQL URL to a REST path is refused rather than half-supported.
+      const graphQLUrl =
+        !payload.config.graphQL?.disable &&
+        strip(new URL(request.url).pathname) ===
+          strip(
+            formatAdminURL({
+              apiRoute: payload.config.routes.api,
+              path: `/${payload.config.routes.graphQL.replace(/^\//, '')}`,
+            }),
+          );
       const requestId = randomUUID();
       let user: TypedUser;
       try {
         user = await authenticate(request.headers, payload);
-        const required = mounted ? route(request, payload, routed) : undefined;
+        const required =
+          mounted && !graphQLUrl ? route(request, payload, routed) : undefined;
         if (!required || !hasAllScopes(principal({ user })!.identity, required))
           throw new Refused(403);
       } catch (error) {
@@ -659,17 +672,17 @@ export function createRest<TUser extends TypedUser>(
                         isGraphQL,
                       }) => {
                         if (!bearer(headers)) return { user: null };
+                        // GraphQL never gets a REST principal, including a GraphQL request a
+                        // REST handler makes in process while the wrapper's context is active.
+                        if (isGraphQL) return { user: null };
                         // A request the wrapper admitted keeps its verified user, even on
-                        // the MCP path when a custom handler (not Xignet MCP) answers it,
-                        // and even when Payload's URL-based `isGraphQL` flag is set by a
-                        // rewrite: the wrapper authorized the path Payload dispatches.
+                        // the MCP path when a custom handler (not Xignet MCP) answers it.
                         const current = authenticated.getStore();
                         if (
                           current &&
                           current.authorization === headers.get('authorization')
                         )
                           return { user: current.user };
-                        if (isGraphQL) return { user: null };
                         // The wrapper decided this request goes to the MCP handler.
                         if (mcpDispatch.getStore()) return { user: null };
                         // Outside the wrapper only the request URL is known.

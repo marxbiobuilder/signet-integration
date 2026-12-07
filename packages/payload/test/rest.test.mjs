@@ -6,7 +6,12 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { buildConfig, getPayload, handleEndpoints } from 'payload';
+import {
+  buildConfig,
+  createPayloadRequest,
+  getPayload,
+  handleEndpoints,
+} from 'payload';
 import { sqliteAdapter } from '@payloadcms/db-sqlite';
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { createXignetPayload } from '../dist/v3.js';
@@ -769,29 +774,101 @@ test('upload file bytes need readFiles, a single safe filename and the collectio
   );
 
   await t.test(
-    'a GraphQL request URL does not drop the principal the wrapper verified',
+    'a rewrite from the GraphQL URL to a REST path is refused',
     async () => {
-      // Payload sets isGraphQL from Request.url; the wrapper authorized the REST
-      // path Payload will dispatch, so the verified principal must still apply.
+      // Payload classifies the request as GraphQL from Request.url (no joins, no
+      // REST principal), so the wrapper refuses instead of dispatching it as REST.
       const request = new Request('https://cms.example.test/api/graphql', {
         headers: {
           authorization: `Bearer ${await f.sign({ scope: 'cms:access cms:read cms:files' })}`,
         },
       });
+      let dispatched = false;
       const response = await f.integration.rest(
         request,
         f.payload,
         { path: '/api/assets/file/shared%20file.txt' },
-        (path) =>
-          handleEndpoints({
-            config: f.config,
-            path,
-            request,
-            payloadInstanceCacheKey: f.dir,
-          }),
+        async () => {
+          dispatched = true;
+          return new Response(null, { status: 204 });
+        },
       );
-      assert.equal(response.status, 200);
-      assert.equal(await response.text(), 'shared bytes');
+      assert.ok(await adapterDenied(response));
+      assert.equal(dispatched, false);
+
+      // Payload appends a slash to the GraphQL path under NEXT_TRAILING_SLASH;
+      // either spelling of the URL is refused.
+      const previous = process.env.NEXT_TRAILING_SLASH;
+      process.env.NEXT_TRAILING_SLASH = 'true';
+      try {
+        for (const url of [
+          'https://cms.example.test/api/graphql',
+          'https://cms.example.test/api/graphql/',
+        ]) {
+          const refused = await f.integration.rest(
+            new Request(url, { headers: request.headers }),
+            f.payload,
+            { path: '/api/assets/file/shared%20file.txt/' },
+            async () => new Response(null, { status: 204 }),
+          );
+          assert.ok(await adapterDenied(refused), url);
+        }
+      } finally {
+        if (previous === undefined) delete process.env.NEXT_TRAILING_SLASH;
+        else process.env.NEXT_TRAILING_SLASH = previous;
+      }
+
+      // With GraphQL disabled Payload treats the URL as REST, so nothing is refused.
+      const restOnly = Object.create(f.payload, {
+        config: {
+          value: { ...f.payload.config, graphQL: { disable: true } },
+        },
+      });
+      const admitted = await f.integration.rest(
+        new Request(request.url, { headers: request.headers }),
+        restOnly,
+        { path: '/api/assets/file/shared%20file.txt' },
+        async () => new Response(null, { status: 204 }),
+      );
+      assert.equal(admitted.status, 204);
+    },
+  );
+
+  await t.test(
+    'a GraphQL request made inside an admitted REST dispatch gets no principal',
+    async () => {
+      const authorization = `Bearer ${await f.sign({ scope: 'cms:access cms:read cms:files' })}`;
+      const users = {};
+      const response = await f.integration.rest(
+        new Request(
+          'https://cms.example.test/api/assets/file/shared%20file.txt',
+          {
+            headers: { authorization },
+          },
+        ),
+        f.payload,
+        { path: '/api/assets/file/shared%20file.txt' },
+        async () => {
+          for (const [name, url] of [
+            ['graphql', 'https://cms.example.test/api/graphql'],
+            ['rest', 'https://cms.example.test/api/assets'],
+          ]) {
+            const req = await createPayloadRequest({
+              config: f.config,
+              request: new Request(url, { headers: { authorization } }),
+              payloadInstanceCacheKey: f.dir,
+            });
+            users[name] = req.user;
+          }
+          return new Response(null, { status: 204 });
+        },
+      );
+      assert.equal(response.status, 204);
+      assert.equal(users.graphql, null);
+      assert.ok(
+        users.rest,
+        'a nested REST request keeps the verified principal',
+      );
     },
   );
 
