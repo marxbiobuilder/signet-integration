@@ -648,6 +648,26 @@ test('upload file bytes need readFiles, a single safe filename and the collectio
   await t.test(
     'Bearer requests may not carry method-override headers on any route',
     async () => {
+      // Including the MCP resource path, which otherwise bypasses the REST adapter.
+      let reached = false;
+      const mcp = await f.integration.rest(
+        new Request('https://cms.example.test/api/mcp', {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${token}`,
+            'content-type': 'application/json',
+            'x-http-method-override': 'GET',
+          },
+          body: JSON.stringify({ fallbackLocale: 'en' }),
+        }),
+        f.payload,
+        async () => {
+          reached = true;
+          return new Response(null, { status: 204 });
+        },
+      );
+      assert.ok(await adapterDenied(mcp));
+      assert.equal(reached, false);
       // Payload rebuilds the URL for a POST with a GET override, so the dispatched path can differ.
       for (const path of [
         '/assets/file/shared%20file.txt',
@@ -1108,7 +1128,23 @@ test('readFiles is rejected without a read policy or on a non-upload collection'
     }),
     /conflict with a custom GET endpoint on media: \/file\/:name/,
   );
-  // Exact rules in an opted-in file namespace must use the spelling the adapter looks up.
+  // A custom POST route under `file/` is not a native file route and keeps its exact rule.
+  createXignetPayload({
+    ...base,
+    rest: {
+      enabled: true,
+      admissionScopes: ['cms:access'],
+      collections: { media: { read: ['cms:read'], readFiles: ['cms:files'] } },
+      endpoints: [
+        {
+          path: '/media/file/jobs/finish',
+          method: 'POST',
+          scopes: ['cms:sync'],
+        },
+      ],
+    },
+  });
+  // Exact GET rules in an opted-in file namespace must use the spelling the adapter looks up.
   for (const path of [
     '/media/FILE/status',
     '/Media/file/status',

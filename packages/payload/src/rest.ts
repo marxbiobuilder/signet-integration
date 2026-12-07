@@ -165,8 +165,10 @@ export function createRest<TUser extends TypedUser>(
       if (policy.readFiles && !reachableCollectionSlug(slug))
         throw new Error(`REST file reads cannot use a globals slug: ${slug}`);
     }
-    // Exact rules inside an opted-in file namespace must use the one spelling the adapter looks up.
+    // Exact GET rules that can name a native file must use the one spelling the adapter looks up.
+    // (The native file handler is GET-only, so custom POST routes under `file/` are unaffected.)
     for (const endpoint of rest.endpoints ?? []) {
+      if (endpoint.method !== 'GET') continue;
       const [, first = '', second = '', ...tail] = endpoint.path.split('/');
       const opted = Object.entries(rest.collections).find(
         ([slug, policy]) =>
@@ -394,10 +396,12 @@ export function createRest<TUser extends TypedUser>(
       payload: Payload,
       next: () => Promise<Response>,
     ): Promise<Response> {
-      // MCP owns its own Bearer validation and route policy.
+      // MCP owns its own Bearer validation and route policy, except that no Bearer
+      // request may carry a method override: Payload could dispatch another path.
       if (
         !bearer(request.headers) ||
-        new URL(request.url).pathname === new URL(options.resource).pathname
+        (new URL(request.url).pathname === new URL(options.resource).pathname &&
+          !methodOverride(request.headers))
       )
         return next();
       const requestId = randomUUID();
