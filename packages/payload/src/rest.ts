@@ -104,10 +104,12 @@ function cannotMatchFileRoute(path: string): boolean {
   const first = /^\/([A-Za-z0-9_-]+)(?:\/|$)/.exec(path)?.[1];
   return first !== undefined && first.toLowerCase() !== 'file';
 }
-/** GET endpoints that Payload would try before its native file handler and that could match it. */
+/** GET or HEAD endpoints that could answer `/file/<filename>` instead of Payload's native GET handler. */
 function fileRouteShadows(endpoints: readonly Endpoint[]): Endpoint[] {
   return endpoints.filter(
-    (e) => e.method === 'get' && !cannotMatchFileRoute(e.path),
+    (e) =>
+      (e.method === 'get' || e.method === 'head') &&
+      !cannotMatchFileRoute(e.path),
   );
 }
 /** Payload appends its native upload endpoints after custom ones; the last `/file/:filename` is native. */
@@ -124,8 +126,15 @@ function nativeFileRoute(endpoints: readonly Endpoint[] | false): boolean {
     native--;
   return native >= 0 && !fileRouteShadows(endpoints.slice(0, native)).length;
 }
+const isPlainObject = (value: unknown) =>
+  typeof value === 'object' &&
+  value !== null &&
+  [Object.prototype, null].includes(Object.getPrototypeOf(value));
 /** Payload dispatches any path starting with `/globals` to globals. */
 const reachableCollectionSlug = (slug: string) => !slug.startsWith('globals');
+const methodOverride = (headers: Headers) =>
+  headers.has('x-http-method-override') ||
+  headers.has('x-payload-http-method-override');
 const bearer = (headers: Headers) =>
   /^Bearer(?:\s|$)/i.test(headers.get('authorization') ?? '');
 
@@ -156,6 +165,25 @@ export function createRest<TUser extends TypedUser>(
       if (policy.readFiles && !reachableCollectionSlug(slug))
         throw new Error(`REST file reads cannot use a globals slug: ${slug}`);
     }
+    // Exact rules inside an opted-in file namespace must use the one spelling the adapter looks up.
+    for (const endpoint of rest.endpoints ?? []) {
+      const [, first = '', second = '', ...tail] = endpoint.path.split('/');
+      const opted = Object.entries(rest.collections).find(
+        ([slug, policy]) =>
+          policy.readFiles && slug.toLowerCase() === first.toLowerCase(),
+      );
+      if (
+        opted &&
+        second.toLowerCase() === 'file' &&
+        (first !== opted[0] ||
+          second !== 'file' ||
+          tail.length !== 1 ||
+          !safeUploadName(tail[0]))
+      )
+        throw new Error(
+          `REST endpoint rule must use the canonical file path: ${endpoint.path}`,
+        );
+    }
     for (const policy of Object.values(rest.globals ?? {}))
       if ('readFiles' in policy)
         throw new Error('REST file reads apply only to upload collections');
@@ -181,6 +209,11 @@ export function createRest<TUser extends TypedUser>(
   const verifier =
     rest && createTokenVerifier({ ...options, audience: options.resource });
   const apiRoot = new URL(options.resource).pathname.replace(/\/mcp$/, '');
+  /** Scopes of an exact GET rule on this upload file, so a stricter rule is never skipped. */
+  const exactFileScopes = (slug: string, filename: string) =>
+    rest?.endpoints?.find(
+      (e) => e.method === 'GET' && e.path === `/${slug}/file/${filename}`,
+    )?.scopes ?? [];
   function route(
     request: Request,
     payload: Payload,
@@ -190,13 +223,10 @@ export function createRest<TUser extends TypedUser>(
     const root = apiRoot;
     if (!path.startsWith(`${root}/`)) return;
     const relative = path.slice(root.length);
-    // Authorize the method Payload will run: it turns a POST with a GET override into a GET.
-    const method =
-      request.method === 'POST' &&
-      (request.headers.get('x-payload-http-method-override') === 'GET' ||
-        request.headers.get('x-http-method-override') === 'GET')
-        ? 'GET'
-        : request.method;
+    // Payload rebuilds the URL (and can change the pathname) for a POST with a GET
+    // override, so Bearer requests may not carry override headers at all.
+    if (methodOverride(request.headers)) return;
+    const method = request.method;
     const plain = !/%|\\|\/\//.test(path);
     const file = /^\/([a-zA-Z0-9_-]+)\/file\/([^/]+)$/.exec(relative);
     const files = file && rest.collections[file[1]];
@@ -221,11 +251,10 @@ export function createRest<TUser extends TypedUser>(
       )
         return;
       // A stricter exact GET policy on the same file still applies, however the name is encoded.
-      const target = `/${file[1]}/file/${decodeURIComponent(file[2])}`;
-      const strict = rest.endpoints?.find(
-        (e) => e.path === target && e.method === 'GET',
-      );
-      return [...fileRoute, ...(strict?.scopes ?? [])];
+      return [
+        ...fileRoute,
+        ...exactFileScopes(file[1], decodeURIComponent(file[2])),
+      ];
     }
     if (!plain) return;
     const endpoint = exact(method);
@@ -323,21 +352,27 @@ export function createRest<TUser extends TypedUser>(
     slug: string | undefined,
   ): Promise<AccessResult> {
     const wrapped = authenticated.getStore();
-    const headers = args.req.headers;
+    const headers = args.req.headers as Headers | undefined;
     const unwrappedBearer =
-      !wrapped && headers instanceof Headers && bearer(headers);
+      !wrapped && typeof headers?.get === 'function' && bearer(headers);
     if (!p && !wrapped && !unwrappedBearer)
       return existing ? existing(args) : Boolean(args.req.user);
-    // A Bearer request is judged only as the principal the wrapper verified, never as a user from another strategy.
-    if (!p || (wrapped && principal({ user: wrapped.user }) !== p))
-      return false;
+    // A Bearer request is judged only as the exact user object the wrapper verified:
+    // not a user from another strategy, and not a copy with changed fields.
+    if (!p || (wrapped && args.req.user !== wrapped.user)) return false;
+    const filename = (args.data as { filename?: unknown } | undefined)
+      ?.filename;
     if (
       !required ||
       !files ||
-      !hasAllScopes(p.identity, [...required, ...files]) ||
-      !safeUploadName(
-        (args.data as { filename?: unknown } | undefined)?.filename,
-      )
+      !slug ||
+      typeof filename !== 'string' ||
+      !safeUploadName(filename) ||
+      !hasAllScopes(p.identity, [
+        ...required,
+        ...files,
+        ...exactFileScopes(slug, filename),
+      ])
     )
       return false;
     // Read the final config: a plugin loaded after this one may enable trash.
@@ -350,8 +385,7 @@ export function createRest<TUser extends TypedUser>(
       : { id: { exists: true } };
     // A plain `true` makes Payload serve any stored object by name; require a matching live upload record.
     if (result === true) return live;
-    if (result && typeof result === 'object' && !Array.isArray(result))
-      return { and: [result, live] };
+    if (isPlainObject(result)) return { and: [result as Where, live] };
     return false;
   }
   return {

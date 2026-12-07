@@ -32,6 +32,7 @@ async function fixture(t, legacyAPIKeys = false) {
   let user;
   const storageDocs = [];
   let imagesRead = () => true;
+  let substitute = false;
   const integration = createXignetPayload({
     issuer,
     jwksUri: `${issuer}/jwks`,
@@ -189,21 +190,38 @@ async function fixture(t, legacyAPIKeys = false) {
       (incoming) => ({
         ...incoming,
         collections: incoming.collections.map((c) =>
-          c.slug === 'bin2'
-            ? { ...c, trash: true }
-            : c.slug === 'late'
-              ? {
-                  ...c,
-                  endpoints: [
-                    ...(c.endpoints || []),
-                    {
-                      path: '/File/:name',
-                      method: 'get',
-                      handler: () => new Response('shadow'),
+          c.slug === 'users'
+            ? {
+                ...c,
+                auth: {
+                  ...c.auth,
+                  // An app normalizer that copies the authenticated user and changes a field.
+                  strategies: c.auth.strategies.map((s) => ({
+                    ...s,
+                    authenticate: async (args) => {
+                      const result = await s.authenticate(args);
+                      return substitute && result.user
+                        ? { ...result, user: { ...result.user, role: 'admin' } }
+                        : result;
                     },
-                  ],
-                }
-              : c,
+                  })),
+                },
+              }
+            : c.slug === 'bin2'
+              ? { ...c, trash: true }
+              : c.slug === 'late'
+                ? {
+                    ...c,
+                    endpoints: [
+                      ...(c.endpoints || []),
+                      {
+                        path: '/File/:name',
+                        method: 'get',
+                        handler: () => new Response('shadow'),
+                      },
+                    ],
+                  }
+                : c,
         ),
       }),
     ],
@@ -266,6 +284,9 @@ async function fixture(t, legacyAPIKeys = false) {
     integration,
     setImagesRead: (fn) => {
       imagesRead = fn;
+    },
+    setSubstitute: (value) => {
+      substitute = value;
     },
     disable: () => {
       active = false;
@@ -496,6 +517,8 @@ test('upload file bytes need readFiles, a single safe filename and the collectio
     });
   await upload('shared', 'shared file.txt', 'shared bytes');
   await upload('private', 'private.txt', 'private bytes');
+  // An extensionless shared file that an exact GET rule protects further.
+  await upload('shared', 'status', 'status bytes');
   await f.payload.create({
     collection: 'documents',
     data: { name: 'unlisted' },
@@ -623,34 +646,33 @@ test('upload file bytes need readFiles, a single safe filename and the collectio
   });
 
   await t.test(
-    'a GET override is authorized as the GET Payload will run',
+    'Bearer requests may not carry method-override headers on any route',
     async () => {
-      for (const header of [
-        'x-http-method-override',
-        'x-payload-http-method-override',
-      ]) {
-        const served = await f.request(
-          '/assets/file/shared%20file.txt',
-          token,
-          'POST',
-          undefined,
-          { [header]: 'GET' },
-        );
-        assert.equal(served.status, 200, header);
-        assert.equal(await served.text(), 'shared bytes');
-        assert.ok(
-          await adapterDenied(
-            await f.request(
-              '/assets/file/shared%20file.txt',
-              await f.sign({ scope: 'cms:access cms:read' }),
-              'POST',
-              undefined,
-              { [header]: 'GET' },
+      // Payload rebuilds the URL for a POST with a GET override, so the dispatched path can differ.
+      for (const path of [
+        '/assets/file/shared%20file.txt',
+        '/sync/info',
+        '/pages',
+      ])
+        for (const [header, value] of [
+          ['x-http-method-override', 'GET'],
+          ['x-payload-http-method-override', 'GET'],
+          ['x-http-method-override', 'POST'],
+        ])
+          assert.ok(
+            await adapterDenied(
+              await f.request(
+                path,
+                token,
+                'POST',
+                { fallbackLocale: 'en' },
+                {
+                  [header]: value,
+                },
+              ),
             ),
-          ),
-          header,
-        );
-      }
+            `${path} ${header}: ${value}`,
+          );
     },
   );
 
@@ -782,9 +804,23 @@ test('upload file bytes need readFiles, a single safe filename and the collectio
       // A stricter exact GET rule adds to the file scopes instead of being skipped.
       for (const path of ['/assets/file/status', '/assets/file/stat%75s'])
         assert.ok(await adapterDenied(await f.request(path, filesOnly)), path);
+      const status = await f.request('/assets/file/status', token);
+      assert.equal(status.status, 200);
+      assert.equal(await status.text(), 'status bytes');
+      // The access layer applies the same rule when an entry point skips the wrapper.
+      const direct = async (scope) =>
+        handleEndpoints({
+          config: f.config,
+          request: new Request(
+            'https://cms.example.test/api/assets/file/status',
+            { headers: { authorization: `Bearer ${await f.sign({ scope })}` } },
+          ),
+          payloadInstanceCacheKey: f.dir,
+        });
+      assert.equal((await direct('cms:access cms:read cms:files')).status, 403);
       assert.equal(
-        await adapterDenied(await f.request('/assets/file/status', token)),
-        false,
+        (await direct('cms:access cms:read cms:files cms:sync')).status,
+        200,
       );
       // A custom POST on the same path reaches its exact rule and handler.
       const posted = await f.request('/assets/file/status', token, 'POST');
@@ -795,7 +831,7 @@ test('upload file bytes need readFiles, a single safe filename and the collectio
           await f.request('/assets/file/status', filesOnly, 'POST'),
         ),
       );
-      // A POST that Payload will run as a GET needs the GET rule, not the POST rule.
+      // A POST with a GET override is refused outright.
       assert.ok(
         await adapterDenied(
           await f.request(
@@ -863,15 +899,35 @@ test('upload file bytes need readFiles, a single safe filename and the collectio
   );
 
   await t.test('a malformed access result is refused', async () => {
-    f.setImagesRead(() => 1);
-    try {
-      const response = await f.request('/images/file/picture.txt', token);
-      assert.equal(response.status, 403);
-      assert.equal(await adapterDenied(response), false);
-    } finally {
-      f.setImagesRead(() => true);
+    for (const result of [1, new Date(), new Map()]) {
+      f.setImagesRead(() => result);
+      try {
+        const response = await f.request('/images/file/picture.txt', token);
+        assert.equal(response.status, 403, String(result));
+        assert.equal(await adapterDenied(response), false);
+      } finally {
+        f.setImagesRead(() => true);
+      }
     }
   });
+
+  await t.test(
+    'a copy of the verified user with changed fields is refused',
+    async () => {
+      f.setSubstitute(true);
+      try {
+        const response = await f.request('/images/file/picture.txt', token);
+        assert.equal(response.status, 403);
+        assert.equal(await adapterDenied(response), false);
+      } finally {
+        f.setSubstitute(false);
+      }
+      assert.equal(
+        (await f.request('/images/file/picture.txt', token)).status,
+        200,
+      );
+    },
+  );
 
   await t.test(
     'a trashed upload record no longer serves its file, even when a later plugin enables trash',
@@ -1024,6 +1080,58 @@ test('readFiles is rejected without a read policy or on a non-upload collection'
   );
   // A literal first segment other than `file` cannot match `/file/<name>`.
   await mediaConfig('/reports/:id?');
+  // A custom HEAD handler could answer instead of the native GET the adapter authorizes.
+  await assert.rejects(
+    buildConfig({
+      secret: randomBytes(32).toString('hex'),
+      serverURL: 'https://cms.example.test',
+      telemetry: false,
+      admin: { user: 'users', importMap: { autoGenerate: false } },
+      typescript: { autoGenerate: false },
+      db: sqliteAdapter({ client: { url: ':memory:' } }),
+      collections: [
+        { slug: 'users', auth: true, fields: [] },
+        {
+          slug: 'media',
+          upload: true,
+          endpoints: [
+            {
+              path: '/file/:name',
+              method: 'head',
+              handler: () => new Response(null),
+            },
+          ],
+          fields: [],
+        },
+      ],
+      plugins: [shadowed.plugin()],
+    }),
+    /conflict with a custom GET endpoint on media: \/file\/:name/,
+  );
+  // Exact rules in an opted-in file namespace must use the spelling the adapter looks up.
+  for (const path of [
+    '/media/FILE/status',
+    '/Media/file/status',
+    '/media/file/status/',
+    '/media/file/a%20b',
+    '/media/file/a/b',
+  ])
+    assert.throws(
+      () =>
+        createXignetPayload({
+          ...base,
+          rest: {
+            enabled: true,
+            admissionScopes: ['cms:access'],
+            collections: {
+              media: { read: ['cms:read'], readFiles: ['cms:files'] },
+            },
+            endpoints: [{ path, method: 'GET', scopes: ['cms:sync'] }],
+          },
+        }),
+      /canonical file path/,
+      path,
+    );
   await assert.rejects(
     buildConfig({
       secret: randomBytes(32).toString('hex'),
