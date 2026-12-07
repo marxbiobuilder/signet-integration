@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## [0.2.0] - 2026-12-07
+
+- Build and publish with pnpm 12.23.0. README: name where strict-peer pnpm consumers apply the `mcp-handler` peer rule (`pnpm-workspace.yaml` on pnpm 11+, `"pnpm".peerDependencyRules` in `package.json` on older pnpm). Both first shipped in `0.1.3-beta.0`.
 
 - REST: upload collections can opt in to Bearer reads of file bytes with `readFiles`. The adapter allows `GET` and `HEAD` `/<slug>/file/<filename>` with a single, once-decoded filename that Payload's `sanitizeFilename` leaves unchanged, and requires `readFiles` in addition to `read` at both the route and the static-file access check. For Xignet principals the read rule also requires a matching upload record that is not in the trash, malformed access results are refused, and a Bearer request is judged only as the principal the wrapper verified. A custom GET endpoint that could shadow the file route (case-insensitively), `readFiles` on a global or a `globals*` slug is a configuration error; endpoints added by later plugins are checked per request. Exact endpoint rules on the file path keep their scopes.
 - REST: refuse Bearer requests that carry a method-override header on every route, including the MCP resource path, because Payload re-dispatches a `POST` with a `GET` override as a `GET` whose query comes from the body, so the method and query it runs differ from the authorized ones. Exact GET rules on a file path also apply at the static-file access check and must use the canonical spelling; custom HEAD endpoints that could answer the file route are a configuration error; file reads require the exact user object the wrapper verified and a plain-object access result. Collection read access, `Range` and `prefix` behave as before.
