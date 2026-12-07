@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
@@ -30,6 +30,7 @@ async function fixture(t, legacyAPIKeys = false) {
   const origin = 'https://cms.example.test';
   let active = true;
   let user;
+  const storageDocs = [];
   const integration = createXignetPayload({
     issuer,
     jwksUri: `${issuer}/jwks`,
@@ -53,6 +54,7 @@ async function fixture(t, legacyAPIKeys = false) {
       collections: {
         documents: { read: ['cms:read'], create: ['cms:write', 'cms:publish'] },
         assets: { read: ['cms:read'], readFiles: ['cms:files'] },
+        images: { read: ['cms:read'], readFiles: ['cms:files'] },
         pages: {
           read: ['cms:read'],
           create: ['cms:write', 'cms:publish'],
@@ -63,7 +65,10 @@ async function fixture(t, legacyAPIKeys = false) {
         settings: { read: ['cms:read'], update: ['cms:write', 'cms:publish'] },
       },
       services: [{ subject: 'service:sync', clientId: 'service:sync' }],
-      endpoints: [{ path: '/sync/info', method: 'GET', scopes: ['cms:sync'] }],
+      endpoints: [
+        { path: '/sync/info', method: 'GET', scopes: ['cms:sync'] },
+        { path: '/sync/file/status', method: 'GET', scopes: ['cms:sync'] },
+      ],
     },
   });
   const localAccess = ({ req }) =>
@@ -103,6 +108,21 @@ async function fixture(t, legacyAPIKeys = false) {
         },
         fields: [{ name: 'name', type: 'text', required: true }],
       },
+      {
+        // Shares the assets directory; boolean read access must not expose its files.
+        slug: 'images',
+        upload: {
+          staticDir: `${dir}/assets`,
+          mimeTypes: ['text/plain'],
+          handlers: [
+            async (req, { doc }) => {
+              storageDocs.push(doc?.filename);
+            },
+          ],
+        },
+        access: { read: () => true },
+        fields: [{ name: 'name', type: 'text', required: true }],
+      },
       { slug: 'private-data', access: { read: () => true }, fields: [] },
     ],
     globals: [
@@ -113,6 +133,11 @@ async function fixture(t, legacyAPIKeys = false) {
       },
     ],
     endpoints: [
+      {
+        path: '/sync/file/status',
+        method: 'get',
+        handler: () => Response.json({ ok: true }),
+      },
       {
         path: '/sync/info',
         method: 'get',
@@ -180,6 +205,7 @@ async function fixture(t, legacyAPIKeys = false) {
     payload,
     config,
     dir,
+    storageDocs,
     integration,
     disable: () => {
       active = false;
@@ -441,15 +467,22 @@ test('upload file bytes need readFiles, a single safe filename and the collectio
 
   await t.test('HEAD is authorized for the app to map to GET', async () => {
     const url = 'https://cms.example.test/api/assets/file/shared%20file.txt';
-    const allowed = await f.integration.rest(
-      new Request(url, {
-        method: 'HEAD',
-        headers: { authorization: `Bearer ${token}` },
-      }),
-      f.payload,
-      async () => new Response(null, { status: 204 }),
-    );
-    assert.equal(allowed.status, 204);
+    const head = new Request(url, {
+      method: 'HEAD',
+      headers: { authorization: `Bearer ${token}` },
+    });
+    // The app answers HEAD from a GET without the body, as the README describes.
+    const allowed = await f.integration.rest(head, f.payload, async () => {
+      const get = await handleEndpoints({
+        config: f.config,
+        request: new Request(head, { method: 'GET' }),
+        payloadInstanceCacheKey: f.dir,
+      });
+      await get.body?.cancel();
+      return new Response(null, { status: get.status, headers: get.headers });
+    });
+    assert.equal(allowed.status, 200);
+    assert.equal(allowed.headers.get('content-length'), '12');
     const denied = await f.integration.rest(
       new Request(url, {
         method: 'HEAD',
@@ -498,6 +531,8 @@ test('upload file bytes need readFiles, a single safe filename and the collectio
       '/assets/file/a%2Fb.txt',
       '/assets/file/a%5Cb.txt',
       '/assets/file/a%00b.txt',
+      '/assets/file/a%C2%85b.txt',
+      '/assets/file/a%7Fb.txt',
       '/assets/file/shared%2520file.txt',
       '/assets/file/%E0%A4%A',
       '/assets/file/shared%20file.txt/',
@@ -547,7 +582,103 @@ test('upload file bytes need readFiles, a single safe filename and the collectio
         });
       };
       assert.equal((await direct('cms:access cms:read')).status, 403);
+      assert.equal((await direct('cms:access cms:files')).status, 403);
       assert.equal((await direct('cms:access cms:read cms:files')).status, 200);
+      const unopted = new Request(
+        'https://cms.example.test/api/documents/file/document.txt',
+        { headers: { authorization: `Bearer ${token}` } },
+      );
+      assert.equal(
+        (
+          await handleEndpoints({
+            config: f.config,
+            request: unopted,
+            payloadInstanceCacheKey: f.dir,
+          })
+        ).status,
+        403,
+      );
+    },
+  );
+
+  await t.test(
+    'a Bearer request without a verified principal cannot fall back to public file access',
+    async () => {
+      await f.payload.create({
+        collection: 'images',
+        data: { name: 'picture' },
+        file: {
+          data: Buffer.from('picture bytes'),
+          mimetype: 'text/plain',
+          name: 'picture.txt',
+          size: 13,
+        },
+      });
+      const unwrapped = (headers) =>
+        handleEndpoints({
+          config: f.config,
+          request: new Request(
+            'https://cms.example.test/api/images/file/picture.txt',
+            { headers },
+          ),
+          payloadInstanceCacheKey: f.dir,
+        });
+      assert.equal((await unwrapped({})).status, 200);
+      assert.equal(
+        (await unwrapped({ authorization: `Bearer ${token}x` })).status,
+        403,
+      );
+    },
+  );
+
+  await t.test(
+    'boolean read access still needs a matching upload record, which reaches the storage handler',
+    async () => {
+      await writeFile(join(f.dir, 'assets', 'orphan.txt'), 'orphan bytes');
+      const orphan = await f.request('/images/file/orphan.txt', token);
+      assert.equal(orphan.status, 403);
+      assert.equal(await adapterDenied(orphan), false);
+      f.storageDocs.length = 0;
+      const listed = await f.request('/images/file/picture.txt', token);
+      assert.equal(listed.status, 200);
+      assert.deepEqual(f.storageDocs, ['picture.txt']);
+    },
+  );
+
+  await t.test(
+    'the Next.js handler path shape reads the same file',
+    async () => {
+      const url = 'https://cms.example.test/api/assets/file/shared%20file.txt';
+      const request = new Request(url, {
+        headers: { authorization: `Bearer ${token}` },
+      });
+      const response = await f.integration.rest(request, f.payload, () =>
+        handleEndpoints({
+          config: f.config,
+          request,
+          // @payloadcms/next re-encodes each decoded slug segment.
+          path: `/api/assets/file/${encodeURIComponent('shared file.txt')}`,
+          payloadInstanceCacheKey: f.dir,
+        }),
+      );
+      assert.equal(response.status, 200);
+      assert.equal(await response.text(), 'shared bytes');
+    },
+  );
+
+  await t.test(
+    'exact endpoints outside opted-in collections keep their own policy',
+    async () => {
+      assert.equal((await f.request('/sync/file/status', token)).status, 200);
+      assert.equal(
+        (
+          await f.request(
+            '/sync/file/status',
+            await f.sign({ scope: 'cms:access cms:read' }),
+          )
+        ).status,
+        403,
+      );
     },
   );
 });
@@ -582,6 +713,56 @@ test('readFiles is rejected without a read policy or on a non-upload collection'
       collections: { pages: { read: ['cms:read'], readFiles: ['cms:files'] } },
     },
   });
+  assert.throws(
+    () =>
+      createXignetPayload({
+        ...base,
+        rest: {
+          enabled: true,
+          admissionScopes: ['cms:access'],
+          collections: {},
+          globals: {
+            settings: { read: ['cms:read'], readFiles: ['cms:files'] },
+          },
+        },
+      }),
+    /only to upload collections/,
+  );
+  const shadowed = createXignetPayload({
+    ...base,
+    rest: {
+      enabled: true,
+      admissionScopes: ['cms:access'],
+      collections: { media: { read: ['cms:read'], readFiles: ['cms:files'] } },
+    },
+  });
+  await assert.rejects(
+    buildConfig({
+      secret: randomBytes(32).toString('hex'),
+      serverURL: 'https://cms.example.test',
+      telemetry: false,
+      admin: { user: 'users', importMap: { autoGenerate: false } },
+      typescript: { autoGenerate: false },
+      db: sqliteAdapter({ client: { url: ':memory:' } }),
+      collections: [
+        { slug: 'users', auth: true, fields: [] },
+        {
+          slug: 'media',
+          upload: true,
+          endpoints: [
+            {
+              path: '/:id/download',
+              method: 'get',
+              handler: () => new Response('custom'),
+            },
+          ],
+          fields: [],
+        },
+      ],
+      plugins: [shadowed.plugin()],
+    }),
+    /conflict with a custom GET endpoint on media: \/:id\/download/,
+  );
   await assert.rejects(
     buildConfig({
       secret: randomBytes(32).toString('hex'),

@@ -9,10 +9,12 @@ import { validateScopes } from '@xignet/core/oauth';
 import type {
   Access,
   Config,
+  Endpoint,
   Payload,
   PayloadRequest,
   TypedUser,
 } from 'payload';
+import { sanitizeFilename } from 'payload/shared';
 import type { XignetPayloadOptions } from './types.js';
 
 export interface RestEntityPolicy {
@@ -29,7 +31,9 @@ export interface RestOptions {
   readonly enabled: boolean;
   readonly admissionScopes: readonly string[];
   readonly collections: Readonly<Record<string, RestEntityPolicy>>;
-  readonly globals?: Readonly<Record<string, Omit<RestEntityPolicy, 'create'>>>;
+  readonly globals?: Readonly<
+    Record<string, Omit<RestEntityPolicy, 'create' | 'readFiles'>>
+  >;
   /** Exact custom paths relative to the API root; no wildcard or inherited permission. */
   readonly endpoints?: readonly {
     readonly path: string;
@@ -67,16 +71,35 @@ class Refused extends Error {
     super('Xignet REST access refused');
   }
 }
-/** One raw path segment, decoded once as Payload does; nothing that could change on a second decode. */
-function uploadFilename(raw: string): boolean {
-  let name: string;
+/**
+ * A decoded upload filename that Payload's storage path builders keep unchanged,
+ * so the authorized filename is the one that is read. `%` is refused so a second
+ * decode elsewhere cannot change it.
+ */
+function safeUploadName(name: unknown): boolean {
+  if (typeof name !== 'string' || /[%\u007f]/.test(name)) return false;
   try {
-    name = decodeURIComponent(raw);
+    return sanitizeFilename(name) === name;
   } catch {
     return false;
   }
+}
+/** One raw path segment, decoded once as Payload does. */
+function uploadFilename(raw: string): boolean {
+  try {
+    return safeUploadName(decodeURIComponent(raw));
+  } catch {
+    return false;
+  }
+}
+/** Could this custom collection endpoint match `/file/<filename>` before Payload's file handler? */
+function shadowsFileRoute(endpoint: Endpoint): boolean {
+  if (endpoint.method !== 'get') return false;
+  const segments = endpoint.path.split('/').filter(Boolean);
   return (
-    name !== '.' && name !== '..' && !/[/\\%\u0000-\u001f\u007f]/.test(name)
+    /[*?+(){}]/.test(endpoint.path) ||
+    (segments.length === 2 &&
+      (segments[0] === 'file' || segments[0].startsWith(':')))
   );
 }
 const bearer = (headers: Headers) =>
@@ -106,6 +129,9 @@ export function createRest<TUser extends TypedUser>(
     for (const policy of Object.values(rest.collections))
       if (policy.readFiles && !policy.read)
         throw new Error('REST file reads also require a read policy');
+    for (const policy of Object.values(rest.globals ?? {}))
+      if ('readFiles' in policy)
+        throw new Error('REST file reads apply only to upload collections');
     for (const endpoint of rest.endpoints ?? []) {
       if (
         !/^\/[a-zA-Z0-9/_-]+$/.test(endpoint.path) ||
@@ -136,15 +162,12 @@ export function createRest<TUser extends TypedUser>(
     const file = /^\/([a-zA-Z0-9_-]+)\/file\/([^/]+)$/.exec(
       path.slice(root.length),
     );
-    if (file) {
-      const policy = rest.collections[file[1]];
-      return policy?.read &&
-        policy.readFiles &&
-        (request.method === 'GET' || request.method === 'HEAD') &&
+    const files = file && rest.collections[file[1]];
+    if (file && files?.read && files.readFiles)
+      return (request.method === 'GET' || request.method === 'HEAD') &&
         uploadFilename(file[2])
-        ? [...policy.read, ...policy.readFiles]
+        ? [...files.read, ...files.readFiles]
         : undefined;
-    }
     if (/%|\\|\/\//.test(path)) return;
     const relative = path.slice(root.length);
     const endpoint = rest.endpoints?.find(
@@ -227,14 +250,42 @@ export function createRest<TUser extends TypedUser>(
     ): Access =>
     async (args) => {
       const p = principal(args.req);
-      // Payload checks collection read access before serving upload bytes.
-      const needed = args.isReadingStaticFile
-        ? required && files && [...required, ...files]
-        : required;
-      if (p && (!needed || !hasAllScopes(p.identity, needed))) return false;
+      if (args.isReadingStaticFile)
+        return fileAccess(args, p, existing, required, files);
+      if (p && (!required || !hasAllScopes(p.identity, required))) return false;
       // Keep all application access filters, including explicit local service policy.
       return existing ? existing(args) : Boolean(args.req.user);
     };
+  /** Payload calls collection read access with `isReadingStaticFile` before serving upload bytes. */
+  async function fileAccess(
+    args: Parameters<Access>[0],
+    p: Principal | undefined,
+    existing: Access | undefined,
+    required?: readonly string[],
+    files?: readonly string[],
+  ) {
+    const headers = args.req.headers;
+    // A Bearer request is judged only as its verified Xignet principal, never as a principal from another strategy.
+    const bearerRequest =
+      headers instanceof Headers &&
+      bearer(headers) &&
+      args.req.pathname !== new URL(options.resource).pathname;
+    if (!p && !bearerRequest)
+      return existing ? existing(args) : Boolean(args.req.user);
+    if (
+      !p ||
+      !required ||
+      !files ||
+      !hasAllScopes(p.identity, [...required, ...files]) ||
+      !safeUploadName(
+        (args.data as { filename?: unknown } | undefined)?.filename,
+      )
+    )
+      return false;
+    const result = await (existing ? existing(args) : Boolean(args.req.user));
+    // A plain `true` makes Payload serve any stored object by name; require a matching upload record.
+    return result === true ? { id: { exists: true } } : result;
+  }
   return {
     async handle(
       request: Request,
@@ -316,6 +367,13 @@ export function createRest<TUser extends TypedUser>(
         if (policy.readFiles && !collection.upload)
           throw new Error(
             `REST file reads require an upload collection: ${slug}`,
+          );
+        const shadow =
+          policy.readFiles &&
+          (collection.endpoints || []).find(shadowsFileRoute);
+        if (shadow)
+          throw new Error(
+            `REST file reads conflict with a custom GET endpoint on ${slug}: ${shadow.path}`,
           );
       }
       for (const slug of Object.keys(rest.globals ?? {}))
