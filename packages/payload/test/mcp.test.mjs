@@ -7,7 +7,12 @@ import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { test } from 'node:test';
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
-import { buildConfig, createLocalReq, getPayload } from 'payload';
+import {
+  buildConfig,
+  createLocalReq,
+  getPayload,
+  handleEndpoints,
+} from 'payload';
 import { sqliteAdapter } from '@payloadcms/db-sqlite';
 import { createXignetPayload } from '../dist/v3.js';
 import { createXignetRouteHandlers } from '../dist/next.js';
@@ -82,6 +87,7 @@ async function fixture(t, writesEnabled = true, extra = {}) {
       scopesSupported: ['cms:publish'],
     },
   };
+  if (extra.rest) options.rest = extra.rest;
   const xignet = createXignetPayload(options);
   const config = await buildConfig({
     secret: randomBytes(32).toString('hex'),
@@ -202,6 +208,8 @@ async function fixture(t, writesEnabled = true, extra = {}) {
   let id = 0;
   return {
     payload,
+    config,
+    folder,
     options,
     xignet,
     checkedDocuments,
@@ -629,13 +637,23 @@ test('the MCP path skips the REST adapter only when Payload runs the Xignet MCP 
   for (const method of ['POST', 'GET'])
     assert.deepEqual(await call(plain, method), { reached: true, status: 204 });
   // A root route registered before the plugin that also matches /mcp.
+  // Payload's matcher decides: `/m/:x?cp` also matches `/mcp` (the optional
+  // parameter takes its slash with it).
   const param = await fixture(t, true, {
     endpoints: [
       { path: '/:tool', method: 'post', handler: () => new Response('custom') },
+      {
+        path: '/m/:x?cp',
+        method: 'get',
+        handler: () => new Response('custom'),
+      },
     ],
   });
-  assert.deepEqual(await call(param, 'POST'), { reached: false, status: 401 });
-  assert.deepEqual(await call(param, 'GET'), { reached: true, status: 204 });
+  for (const method of ['POST', 'GET'])
+    assert.deepEqual(await call(param, method), {
+      reached: false,
+      status: 401,
+    });
   // A collection named mcp, added by a later plugin, is resolved before root endpoints.
   const collection = await fixture(t, true, {
     plugins: [
@@ -650,6 +668,55 @@ test('the MCP path skips the REST adapter only when Payload runs the Xignet MCP 
       reached: false,
       status: 401,
     });
+});
+
+test('wrapped MCP requests reach MCP authentication through Payload dispatch, and a shadowing handler is refused with a valid REST credential', async (t) => {
+  const send = (f, token) => {
+    const request = new Request(f.options.resource, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+    });
+    return f.xignet.rest(request, f.payload, () =>
+      handleEndpoints({
+        config: f.config,
+        request,
+        payloadInstanceCacheKey: f.folder,
+      }),
+    );
+  };
+  const plain = await fixture(t);
+  const served = await send(plain, await plain.token());
+  assert.equal(served.status, 200);
+  assert.match(await served.text(), /"tools"/);
+  // Without a token's MCP scopes, MCP itself refuses (its own policy, not REST's).
+  assert.equal((await send(plain, await plain.token('cms:read'))).status, 403);
+  let reached = false;
+  const shadowed = await fixture(t, true, {
+    endpoints: [
+      {
+        path: '/:tool',
+        method: 'post',
+        handler: () => {
+          reached = true;
+          return new Response('custom');
+        },
+      },
+    ],
+    rest: {
+      enabled: true,
+      admissionScopes: ['cms:access'],
+      collections: { bulletins: { read: ['cms:read'] } },
+    },
+  });
+  const refused = await send(shadowed, await shadowed.token());
+  assert.equal(refused.status, 403);
+  assert.equal((await refused.json()).error, 'insufficient_permission');
+  assert.equal(reached, false);
 });
 
 test('unsafe or ambiguous MCP policies are rejected at configuration', async () => {

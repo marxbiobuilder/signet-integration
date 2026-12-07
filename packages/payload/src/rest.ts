@@ -17,6 +17,7 @@ import type {
   Where,
 } from 'payload';
 import { sanitizeFilename } from 'payload/shared';
+import { match } from 'path-to-regexp';
 import type { XignetPayloadOptions } from './types.js';
 
 export interface RestEntityPolicy {
@@ -95,14 +96,28 @@ function uploadFilename(raw: string): boolean {
   }
 }
 /**
- * True only when Payload's matcher (path-to-regexp 6, case-insensitive) cannot
- * match this endpoint path against `/file/<filename>`: the root, a literal first
- * segment other than `file`, or a single plain parameter segment.
+ * The literal text every match of a path-to-regexp 6 pattern starts with: the text
+ * before the first special character, minus a `/` or `.` that a parameter would
+ * take as its optional prefix.
+ */
+function mandatoryPrefix(pattern: string): string {
+  const special = pattern.search(/[:{(*?+\\]/);
+  if (special < 0) return pattern;
+  const prefix = pattern.slice(0, special);
+  return pattern[special] === ':' && /[/.]$/.test(prefix)
+    ? prefix.slice(0, -1)
+    : prefix;
+}
+/**
+ * True only when Payload's matcher (path-to-regexp 6, case-insensitive) provably
+ * cannot match this endpoint path against any `/file/<filename>`: the root, a
+ * single plain parameter, or a mandatory prefix that diverges from `/file/`.
+ * Configuration-time feedback only; requests are checked with the matcher itself.
  */
 function cannotMatchFileRoute(path: string): boolean {
   if (path === '/' || /^\/:[A-Za-z0-9_]+$/.test(path)) return true;
-  const first = /^\/([A-Za-z0-9_-]+)(?:\/|$)/.exec(path)?.[1];
-  return first !== undefined && first.toLowerCase() !== 'file';
+  const prefix = mandatoryPrefix(path).toLowerCase();
+  return !'/file/'.startsWith(prefix) && !prefix.startsWith('/file/');
 }
 /** GET or HEAD endpoints that could answer `/file/<filename>` instead of Payload's native GET handler. */
 function fileRouteShadows(endpoints: readonly Endpoint[]): Endpoint[] {
@@ -113,34 +128,16 @@ function fileRouteShadows(endpoints: readonly Endpoint[]): Endpoint[] {
   );
 }
 /**
- * Whether Payload's matcher (path-to-regexp 6: case-insensitive, whole path) could
- * match `pattern` against the adjusted request `path`. Decided exactly for literal
- * and plain `:param` segments; a differing literal first segment also rules a
- * pattern out. Any other syntax counts as a possible match.
+ * Payload 3.93's own endpoint test: path-to-regexp 6.3.0 `match` with the same
+ * options, on the same adjusted path. A pattern or path the matcher rejects with
+ * an error counts as a match, so the request is refused rather than admitted.
  */
-function mayMatch(pattern: string, path: string): boolean {
-  const have = pattern.split('/');
-  const want = path.split('/');
-  const literal = (s: string) => /^[A-Za-z0-9_-]+$/.test(s);
-  if (
-    literal(have[1] ?? '') &&
-    have[1].toLowerCase() !== want[1]?.toLowerCase()
-  )
-    return false;
-  if (pattern === '/') return path === '/';
-  if (
-    have[0] !== '' ||
-    !have.slice(1).every((s) => literal(s) || /^:[A-Za-z0-9_]+$/.test(s))
-  )
+function matches(pattern: string, path: string): boolean {
+  try {
+    return Boolean(match(pattern, { decode: decodeURIComponent })(path));
+  } catch {
     return true;
-  return (
-    have.length === want.length &&
-    have.every((s, i) =>
-      s.startsWith(':')
-        ? want[i] !== ''
-        : s.toLowerCase() === want[i].toLowerCase(),
-    )
-  );
+  }
 }
 /**
  * Payload appends its native endpoints after custom ones, so the last entry with
@@ -159,10 +156,22 @@ function nativeIndex(
     native--;
   return native;
 }
-function nativeFileRoute(endpoints: readonly Endpoint[] | false): boolean {
+/** The native file handler answers this `/file/<raw>` path: no earlier GET or HEAD endpoint matches it. */
+function nativeFileRoute(
+  endpoints: readonly Endpoint[] | false | undefined,
+  path: string,
+): boolean {
   if (!endpoints) return false;
   const native = nativeIndex(endpoints, 'get', '/file/:filename');
-  return native >= 0 && !fileRouteShadows(endpoints.slice(0, native)).length;
+  return (
+    native >= 0 &&
+    !endpoints
+      .slice(0, native)
+      .some(
+        (e) =>
+          (e.method === 'get' || e.method === 'head') && matches(e.path, path),
+      )
+  );
 }
 /**
  * True only when Payload, which runs the first matching endpoint, will select the
@@ -182,7 +191,7 @@ function nativeSelected(
     native >= 0 &&
     !endpoints
       .slice(0, native)
-      .some((e) => e.method === m && mayMatch(e.path, path))
+      .some((e) => e.method === m && matches(e.path, path))
   );
 }
 const isPlainObject = (value: unknown) =>
@@ -221,8 +230,9 @@ export function createRest<TUser extends TypedUser>(
     for (const [slug, policy] of Object.entries(rest.collections)) {
       if (policy.readFiles && !policy.read)
         throw new Error('REST file reads also require a read policy');
-      if (policy.readFiles && !reachableCollectionSlug(slug))
-        throw new Error(`REST file reads cannot use a globals slug: ${slug}`);
+      // Payload routes any path starting with `/globals` to globals or root endpoints.
+      if (!reachableCollectionSlug(slug))
+        throw new Error(`REST collections cannot use a globals slug: ${slug}`);
     }
     // Exact GET rules that can name a native file must use the one spelling the adapter looks up.
     // (The native file handler is GET-only, so custom POST routes under `file/` are unaffected.)
@@ -285,7 +295,7 @@ export function createRest<TUser extends TypedUser>(
     if (Object.hasOwn(payload.collections, 'mcp')) return false;
     const m = method.toLowerCase();
     const first = (payload.config.endpoints || []).find(
-      (e) => e.method === m && mayMatch(e.path, '/mcp'),
+      (e) => e.method === m && matches(e.path, '/mcp'),
     );
     return first !== undefined && mcpHandlers.has(first.handler);
   }
@@ -326,7 +336,8 @@ export function createRest<TUser extends TypedUser>(
       if (
         !uploadFilename(file[2]) ||
         !nativeFileRoute(
-          payload.collections[file[1]]?.config.endpoints ?? false,
+          payload.collections[file[1]]?.config.endpoints,
+          relative.slice(file[1].length + 1),
         )
       )
         return;
@@ -356,6 +367,7 @@ export function createRest<TUser extends TypedUser>(
         ? granted
         : undefined;
     }
+    if (!reachableCollectionSlug(parts[0])) return;
     const policy = rest.collections[parts[0]];
     if (!policy || (parts.length !== 1 && parts.length !== 2)) return;
     // Only native document IDs. Excludes auth, versions, access and custom routes.

@@ -70,6 +70,8 @@ async function fixture(t, legacyAPIKeys = false) {
           create: ['cms:write'],
           update: ['cms:write'],
         },
+        tricky: { read: ['cms:read'] },
+        late2: { read: ['cms:read'], readFiles: ['cms:files'] },
       },
       globals: {
         settings: { read: ['cms:read'], update: ['cms:write', 'cms:publish'] },
@@ -121,6 +123,21 @@ async function fixture(t, legacyAPIKeys = false) {
           { path: '/:key', method: 'patch', handler: () => custom() },
         ],
         fields: [{ name: 'title', type: 'text' }],
+      },
+      {
+        // `/1/:k?23` matches `/123`: the optional parameter takes its slash with it.
+        slug: 'tricky',
+        access: { read: () => true },
+        endpoints: [
+          { path: '/1/:k?23', method: 'get', handler: () => custom() },
+        ],
+        fields: [{ name: 'id', type: 'number', required: true }],
+      },
+      {
+        slug: 'late2',
+        upload: { staticDir: `${dir}/late2`, mimeTypes: ['text/plain'] },
+        access: { read: () => true },
+        fields: [{ name: 'name', type: 'text', required: true }],
       },
       {
         slug: 'documents',
@@ -238,28 +255,41 @@ async function fixture(t, legacyAPIKeys = false) {
               }
             : c.slug === 'bin2'
               ? { ...c, trash: true }
-              : c.slug === 'shadowed'
+              : c.slug === 'late2'
                 ? {
                     ...c,
-                    // Shadows the native list handler.
+                    // Matches `/file/<name>` though its first literal is `f`.
                     endpoints: [
-                      ...c.endpoints,
-                      { path: '/:any?', method: 'get', handler: custom },
+                      ...(c.endpoints || []),
+                      {
+                        path: '/f/:x?ile/:name',
+                        method: 'get',
+                        handler: custom,
+                      },
                     ],
                   }
-                : c.slug === 'late'
+                : c.slug === 'shadowed'
                   ? {
                       ...c,
+                      // Shadows the native list handler.
                       endpoints: [
-                        ...(c.endpoints || []),
-                        {
-                          path: '/File/:name',
-                          method: 'get',
-                          handler: () => new Response('shadow'),
-                        },
+                        ...c.endpoints,
+                        { path: '/:any?', method: 'get', handler: custom },
                       ],
                     }
-                  : c,
+                  : c.slug === 'late'
+                    ? {
+                        ...c,
+                        endpoints: [
+                          ...(c.endpoints || []),
+                          {
+                            path: '/File/:name',
+                            method: 'get',
+                            handler: () => new Response('shadow'),
+                          },
+                        ],
+                      }
+                    : c,
         ),
       }),
     ],
@@ -1026,6 +1056,7 @@ test('native REST grants never admit a custom handler Payload selects first', as
     collection: 'shadowed',
     data: { title: 'shadowed' },
   });
+  await f.payload.create({ collection: 'tricky', data: { id: 123 } });
   for (const [path, method, data] of [
     [`/shadowed/${shadowed.id}`, 'GET'],
     // Shadowed by a plugin loaded after Xignet.
@@ -1033,6 +1064,8 @@ test('native REST grants never admit a custom handler Payload selects first', as
     ['/shadowed', 'POST', { title: 'created' }],
     [`/shadowed/${shadowed.id}`, 'PATCH', { title: 'updated' }],
     ['/globals/banner', 'GET'],
+    ['/tricky/123', 'GET'],
+    ['/late2/file/a.txt', 'GET'],
   ])
     assert.ok(
       await denied(await f.request(path, token, method, data)),
@@ -1111,6 +1144,20 @@ test('readFiles is rejected without a read policy or on a non-upload collection'
       }),
     /cannot use a globals slug: globals-media/,
   );
+  // Payload dispatches `/globals...` to globals or root endpoints, never to a collection.
+  for (const slug of ['globals', 'globalsx'])
+    assert.throws(
+      () =>
+        createXignetPayload({
+          ...base,
+          rest: {
+            enabled: true,
+            admissionScopes: ['cms:access'],
+            collections: { [slug]: { read: ['cms:read'] } },
+          },
+        }),
+      new RegExp(`cannot use a globals slug: ${slug}`),
+    );
   const shadowed = createXignetPayload({
     ...base,
     rest: {
@@ -1172,8 +1219,13 @@ test('readFiles is rejected without a read policy or on a non-upload collection'
     mediaConfig('/File/:name'),
     /conflict with a custom GET endpoint on media: \/File\/:name/,
   );
-  // A literal first segment other than `file` cannot match `/file/<name>`.
+  // A mandatory literal prefix that diverges from `/file/` cannot match `/file/<name>`.
   await mediaConfig('/reports/:id?');
+  // But `/f/:x?ile/:name` does: the optional parameter takes its slash with it.
+  await assert.rejects(
+    mediaConfig('/f/:x?ile/:name'),
+    /conflict with a custom GET endpoint on media: \/f\/:x\?ile\/:name/,
+  );
   // A custom HEAD handler could answer instead of the native GET the adapter authorizes.
   await assert.rejects(
     buildConfig({

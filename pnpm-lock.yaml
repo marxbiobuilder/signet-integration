@@ -320,6 +320,9 @@ importers:
       jose:
         specifier: ^5.10.0
         version: 5.10.0
+      path-to-regexp:
+        specifier: 6.3.0
+        version: 6.3.0
     devDependencies:
       '@payloadcms/db-sqlite':
         specifier: 3.93.0
