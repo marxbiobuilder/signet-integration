@@ -57,6 +57,7 @@ async function fixture(t, legacyAPIKeys = false) {
         assets: { read: ['cms:read'], readFiles: ['cms:files'] },
         images: { read: ['cms:read'], readFiles: ['cms:files'] },
         bin: { read: ['cms:read'], readFiles: ['cms:files'] },
+        bin2: { read: ['cms:read'], readFiles: ['cms:files'] },
         late: { read: ['cms:read'], readFiles: ['cms:files'] },
         pages: {
           read: ['cms:read'],
@@ -72,7 +73,7 @@ async function fixture(t, legacyAPIKeys = false) {
         { path: '/sync/info', method: 'GET', scopes: ['cms:sync'] },
         { path: '/sync/file/status', method: 'GET', scopes: ['cms:sync'] },
         { path: '/assets/file/status', method: 'GET', scopes: ['cms:sync'] },
-        { path: '/assets/file/status', method: 'POST', scopes: ['cms:sync'] },
+        { path: '/assets/file/status', method: 'POST', scopes: ['cms:write'] },
       ],
     },
   });
@@ -124,8 +125,15 @@ async function fixture(t, legacyAPIKeys = false) {
       {
         slug: 'bin',
         trash: true,
+        versions: { drafts: true },
         upload: { staticDir: `${dir}/bin`, mimeTypes: ['text/plain'] },
         access: { read: () => true, delete: () => true, update: () => true },
+        fields: [{ name: 'name', type: 'text', required: true }],
+      },
+      {
+        slug: 'bin2',
+        upload: { staticDir: `${dir}/bin2`, mimeTypes: ['text/plain'] },
+        access: { read: () => true, update: () => true },
         fields: [{ name: 'name', type: 'text', required: true }],
       },
       {
@@ -177,23 +185,25 @@ async function fixture(t, legacyAPIKeys = false) {
     ],
     plugins: [
       integration.plugin(),
-      // A plugin loaded after Xignet adds a GET endpoint that would shadow the native file route.
+      // A plugin loaded after Xignet enables trash on bin2 and adds a GET endpoint that would shadow late's file route.
       (incoming) => ({
         ...incoming,
         collections: incoming.collections.map((c) =>
-          c.slug === 'late'
-            ? {
-                ...c,
-                endpoints: [
-                  ...(c.endpoints || []),
-                  {
-                    path: '/File/:name',
-                    method: 'get',
-                    handler: () => new Response('shadow'),
-                  },
-                ],
-              }
-            : c,
+          c.slug === 'bin2'
+            ? { ...c, trash: true }
+            : c.slug === 'late'
+              ? {
+                  ...c,
+                  endpoints: [
+                    ...(c.endpoints || []),
+                    {
+                      path: '/File/:name',
+                      method: 'get',
+                      handler: () => new Response('shadow'),
+                    },
+                  ],
+                }
+              : c,
         ),
       }),
     ],
@@ -592,11 +602,10 @@ test('upload file bytes need readFiles, a single safe filename and the collectio
       assert.ok(await adapterDenied(await f.request(path, token)), path);
   });
 
-  await t.test('other methods and method overrides stay closed', async () => {
+  await t.test('other methods stay closed', async () => {
     for (const [method, headers] of [
       ['POST', {}],
-      ['POST', { 'x-http-method-override': 'GET' }],
-      ['POST', { 'x-payload-http-method-override': 'GET' }],
+      ['POST', { 'x-http-method-override': 'get' }],
       ['DELETE', {}],
     ])
       assert.ok(
@@ -612,6 +621,38 @@ test('upload file bytes need readFiles, a single safe filename and the collectio
         `${method} ${JSON.stringify(headers)}`,
       );
   });
+
+  await t.test(
+    'a GET override is authorized as the GET Payload will run',
+    async () => {
+      for (const header of [
+        'x-http-method-override',
+        'x-payload-http-method-override',
+      ]) {
+        const served = await f.request(
+          '/assets/file/shared%20file.txt',
+          token,
+          'POST',
+          undefined,
+          { [header]: 'GET' },
+        );
+        assert.equal(served.status, 200, header);
+        assert.equal(await served.text(), 'shared bytes');
+        assert.ok(
+          await adapterDenied(
+            await f.request(
+              '/assets/file/shared%20file.txt',
+              await f.sign({ scope: 'cms:access cms:read' }),
+              'POST',
+              undefined,
+              { [header]: 'GET' },
+            ),
+          ),
+          header,
+        );
+      }
+    },
+  );
 
   await t.test(
     'an unwrapped entry point still needs readFiles at the access layer',
@@ -754,6 +795,18 @@ test('upload file bytes need readFiles, a single safe filename and the collectio
           await f.request('/assets/file/status', filesOnly, 'POST'),
         ),
       );
+      // A POST that Payload will run as a GET needs the GET rule, not the POST rule.
+      assert.ok(
+        await adapterDenied(
+          await f.request(
+            '/assets/file/status',
+            await f.sign({ scope: 'cms:access cms:read cms:files cms:write' }),
+            'POST',
+            undefined,
+            { 'x-http-method-override': 'GET' },
+          ),
+        ),
+      );
     },
   );
 
@@ -821,30 +874,30 @@ test('upload file bytes need readFiles, a single safe filename and the collectio
   });
 
   await t.test(
-    'a trashed upload record no longer serves its file',
+    'a trashed upload record no longer serves its file, even when a later plugin enables trash',
     async () => {
-      const doc = await f.payload.create({
-        collection: 'bin',
-        data: { name: 'binned' },
-        file: {
-          data: Buffer.from('binned bytes'),
-          mimetype: 'text/plain',
-          name: 'binned.txt',
-          size: 12,
-        },
-      });
-      assert.equal(
-        (await f.request('/bin/file/binned.txt', token)).status,
-        200,
-      );
-      await f.payload.update({
-        collection: 'bin',
-        id: doc.id,
-        data: { deletedAt: new Date().toISOString() },
-      });
-      const trashed = await f.request('/bin/file/binned.txt', token);
-      assert.equal(trashed.status, 403);
-      assert.equal(await adapterDenied(trashed), false);
+      for (const collection of ['bin', 'bin2']) {
+        const doc = await f.payload.create({
+          collection,
+          data: { name: 'binned' },
+          file: {
+            data: Buffer.from('binned bytes'),
+            mimetype: 'text/plain',
+            name: 'binned.txt',
+            size: 12,
+          },
+        });
+        const path = `/${collection}/file/binned.txt`;
+        assert.equal((await f.request(path, token)).status, 200, collection);
+        await f.payload.update({
+          collection,
+          id: doc.id,
+          data: { deletedAt: new Date().toISOString() },
+        });
+        const trashed = await f.request(path, token);
+        assert.equal(trashed.status, 403, collection);
+        assert.equal(await adapterDenied(trashed), false);
+      }
     },
   );
 });

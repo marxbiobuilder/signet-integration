@@ -190,6 +190,13 @@ export function createRest<TUser extends TypedUser>(
     const root = apiRoot;
     if (!path.startsWith(`${root}/`)) return;
     const relative = path.slice(root.length);
+    // Authorize the method Payload will run: it turns a POST with a GET override into a GET.
+    const method =
+      request.method === 'POST' &&
+      (request.headers.get('x-payload-http-method-override') === 'GET' ||
+        request.headers.get('x-http-method-override') === 'GET')
+        ? 'GET'
+        : request.method;
     const plain = !/%|\\|\/\//.test(path);
     const file = /^\/([a-zA-Z0-9_-]+)\/file\/([^/]+)$/.exec(relative);
     const files = file && rest.collections[file[1]];
@@ -204,9 +211,8 @@ export function createRest<TUser extends TypedUser>(
           )
         : undefined;
     if (file && fileRoute) {
-      const read = request.method === 'GET' || request.method === 'HEAD';
       // Other methods on this path reach custom handlers; only their exact policy applies.
-      if (!read) return exact(request.method)?.scopes;
+      if (method !== 'GET' && method !== 'HEAD') return exact(method)?.scopes;
       if (
         !uploadFilename(file[2]) ||
         !nativeFileRoute(
@@ -222,14 +228,14 @@ export function createRest<TUser extends TypedUser>(
       return [...fileRoute, ...(strict?.scopes ?? [])];
     }
     if (!plain) return;
-    const endpoint = exact(request.method);
+    const endpoint = exact(method);
     if (endpoint) return endpoint.scopes;
     const parts = relative.slice(1).split('/');
     if (parts[0] === 'globals' && parts.length === 2) {
       const policy = rest.globals?.[parts[1]];
-      return request.method === 'GET'
+      return method === 'GET'
         ? policy?.read
-        : request.method === 'POST'
+        : method === 'POST'
           ? policy?.update
           : undefined;
     }
@@ -241,9 +247,9 @@ export function createRest<TUser extends TypedUser>(
       !/^(?:[0-9]+|[a-fA-F0-9]{24}|[a-fA-F0-9-]{36})$/.test(parts[1])
     )
       return;
-    if (request.method === 'GET') return policy.read;
-    if (parts.length === 1 && request.method === 'POST') return policy.create;
-    if (parts.length === 2 && request.method === 'PATCH') return policy.update;
+    if (method === 'GET') return policy.read;
+    if (parts.length === 1 && method === 'POST') return policy.create;
+    if (parts.length === 2 && method === 'PATCH') return policy.update;
   }
   async function authenticate(headers: Headers, payload: Payload) {
     if (!rest?.enabled || !verifier) throw new Refused(401);
@@ -297,12 +303,12 @@ export function createRest<TUser extends TypedUser>(
       existing: Access | undefined,
       required?: readonly string[],
       files?: readonly string[],
-      trash = false,
+      slug?: string,
     ): Access =>
     async (args) => {
       const p = principal(args.req);
       if (args.isReadingStaticFile)
-        return fileAccess(args, p, existing, required, files, trash);
+        return fileAccess(args, p, existing, required, files, slug);
       if (p && (!required || !hasAllScopes(p.identity, required))) return false;
       // Keep all application access filters, including explicit local service policy.
       return existing ? existing(args) : Boolean(args.req.user);
@@ -314,7 +320,7 @@ export function createRest<TUser extends TypedUser>(
     existing: Access | undefined,
     required: readonly string[] | undefined,
     files: readonly string[] | undefined,
-    trash: boolean,
+    slug: string | undefined,
   ): Promise<AccessResult> {
     const wrapped = authenticated.getStore();
     const headers = args.req.headers;
@@ -334,9 +340,12 @@ export function createRest<TUser extends TypedUser>(
       )
     )
       return false;
+    // Read the final config: a plugin loaded after this one may enable trash.
+    const collection = slug && args.req.payload.collections[slug]?.config;
+    if (!collection) return false;
     const result = await (existing ? existing(args) : Boolean(args.req.user));
     // Payload's raw lookup sees soft-deleted rows; exclude them.
-    const live: Where = trash
+    const live: Where = collection.trash
       ? { deletedAt: { exists: false } }
       : { id: { exists: true } };
     // A plain `true` makes Payload serve any stored object by name; require a matching live upload record.
@@ -487,7 +496,7 @@ export function createRest<TUser extends TypedUser>(
               c.access?.read,
               rest.collections[c.slug]?.read,
               rest.collections[c.slug]?.readFiles,
-              Boolean(c.trash),
+              c.slug,
             ),
             create: guard(c.access?.create, rest.collections[c.slug]?.create),
             update: guard(c.access?.update, rest.collections[c.slug]?.update),
